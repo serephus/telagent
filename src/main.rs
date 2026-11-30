@@ -1,8 +1,11 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use teloxide::{Bot, dispatching::Dispatcher};
+use teloxide::{
+    Bot, dispatching::Dispatcher, error_handlers::LoggingErrorHandler,
+    update_listeners::polling_default,
+};
 use tracing_subscriber::{EnvFilter, fmt};
 
 mod app;
@@ -114,8 +117,21 @@ async fn run_daemon(config: Config) -> Result<()> {
         .dependencies(dptree::deps![state.clone()])
         .build();
     let dispatcher_task = tokio::spawn(async move {
-        dispatcher.dispatch().await;
-        tracing::error!("telegram dispatcher stopped");
+        loop {
+            let listener = polling_default(bot.clone()).await;
+            let error_handler =
+                LoggingErrorHandler::with_custom_text("An error from the update listener");
+            match dispatcher
+                .try_dispatch_with_listener(listener, error_handler)
+                .await
+            {
+                Ok(()) => tracing::warn!("telegram dispatcher stopped; restarting"),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to start telegram dispatcher; retrying")
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     });
 
     let outbox_state = (*state).clone();

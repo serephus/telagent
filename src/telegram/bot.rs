@@ -563,7 +563,12 @@ async fn export_history(
         }
     };
 
-    let session_id = match options.session_id {
+    let ExportArgs {
+        session_id,
+        title,
+        reveal,
+    } = options;
+    let session_id = match session_id {
         Some(session_id) => session_id,
         None => match reply_session_id {
             Some(session_id) => session_id.to_string(),
@@ -577,11 +582,35 @@ async fn export_history(
         },
     };
 
-    send(bot, chat_id, format!("Exporting {session_id} history...")).await?;
+    let progress = bot
+        .send_message(chat_id, format!("Exporting {session_id} history..."))
+        .link_preview_options(LinkPreviewOptions {
+            is_disabled: true,
+            url: None,
+            prefer_small_media: false,
+            prefer_large_media: false,
+            show_above_text: false,
+        })
+        .await?;
+    let result = export_history_upload(bot, state, chat_id, &session_id, title, reveal).await;
+    state
+        .notifier
+        .delete_telegram_message(Some(chat_id.0), Some(progress.id.0))
+        .await;
+    result
+}
 
-    let directory = state.session_directory(&session_id).await?;
-    let session = state.get_or_placeholder_session(&session_id).await?;
-    let messages = match state.backend.history(&session_id, &directory).await {
+async fn export_history_upload(
+    bot: &Bot,
+    state: &AppState,
+    chat_id: ChatId,
+    session_id: &str,
+    title: Option<String>,
+    reveal: Option<String>,
+) -> Result<()> {
+    let directory = state.session_directory(session_id).await?;
+    let session = state.get_or_placeholder_session(session_id).await?;
+    let messages = match state.backend.history(session_id, &directory).await {
         Ok(messages) => messages,
         Err(error) => {
             send(bot, chat_id, format!("Export failed: {error}")).await?;
@@ -599,13 +628,11 @@ async fn export_history(
         return Ok(());
     }
 
-    let title = options
-        .title
+    let title = title
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| render::session_title(&session).to_string());
     let title = render::truncate(title.trim(), 200);
-    let reveal = options
-        .reveal
+    let reveal = reveal
         .as_deref()
         .filter(|reveal| !reveal.eq_ignore_ascii_case("now"));
 
@@ -631,12 +658,13 @@ async fn export_history(
         }
     }
 
-    let mut message = if urls.len() == 1 {
+    let message = if urls.len() == 1 {
         format!("Exported {session_id} history to {}", urls[0])
     } else {
-        format!("Exported {session_id} history in {} parts:", urls.len())
+        let mut message = format!("Exported {session_id} history in {} parts:", urls.len());
+        append_export_urls(&mut message, &urls);
+        message
     };
-    append_export_urls(&mut message, &urls);
     send_export_message(bot, state, chat_id, &message).await?;
 
     Ok(())

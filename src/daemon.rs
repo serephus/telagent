@@ -507,7 +507,9 @@ async fn handle_event(state: &AppState, event: AgentEvent) -> Result<()> {
             request_id,
         } => {
             tracing::debug!(?session_id, request_id, "question replied");
-            let _ = state.db.remove_pending_request(&request_id).await;
+            if let Err(error) = state.forget_pending_request(&request_id).await {
+                tracing::warn!(%error, request_id, "failed to remove replied question request");
+            }
         }
         AgentEvent::Other(kind) => {
             tracing::trace!(kind, "ignoring opencode event");

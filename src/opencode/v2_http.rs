@@ -14,8 +14,8 @@ use crate::{
         backend::{AgentEvent, EventStream, OpenCodeBackend},
         types::{
             CacheTokens, MessageInfo, MessageTime, MessageTokens, MessageWithParts, ModelInfo,
-            ModelRef, Part, PermissionReply, PermissionRequest, QuestionRequest, RawEvent,
-            SessionContext, SessionInfo, SessionModel, SessionStatus,
+            ModelRef, Part, PermissionReply, PermissionRequest, QuestionInfo, QuestionOption,
+            QuestionRequest, RawEvent, SessionContext, SessionInfo, SessionModel, SessionStatus,
         },
     },
 };
@@ -239,7 +239,7 @@ impl OpenCodeBackend for V2Http {
 
     async fn health(&self) -> Result<()> {
         let response = self
-            .request(reqwest::Method::GET, "/api/health")
+            .request(reqwest::Method::GET, "/api/info")
             .send()
             .await?;
         ensure_success(response).await
@@ -285,7 +285,7 @@ impl OpenCodeBackend for V2Http {
     }
 
     async fn compact_session(&self, session_id: &str, _directory: &str) -> Result<()> {
-        self.post_empty(&format!("/api/session/{session_id}/compact"))
+        self.post_json(&format!("/api/session/{session_id}/compact"), &json!({}))
             .await
     }
 
@@ -442,16 +442,16 @@ impl OpenCodeBackend for V2Http {
     async fn history(&self, session_id: &str, _directory: &str) -> Result<Vec<MessageWithParts>> {
         let mut messages = Vec::new();
         let mut cursor: Option<String> = None;
+        let path = format!("/api/session/{session_id}/message");
         for _ in 0..MAX_HISTORY_PAGES {
-            let path = match &cursor {
-                Some(cursor) => format!(
-                    "/api/session/{session_id}/message?limit={HISTORY_PAGE_SIZE}&cursor={cursor}"
-                ),
-                None => {
-                    format!("/api/session/{session_id}/message?limit={HISTORY_PAGE_SIZE}&order=asc")
-                }
+            let mut request = self
+                .request(reqwest::Method::GET, &path)
+                .query(&[("limit", HISTORY_PAGE_SIZE.to_string())]);
+            request = match &cursor {
+                Some(cursor) => request.query(&[("cursor", cursor.clone())]),
+                None => request.query(&[("order", "asc".to_string())]),
             };
-            let response: MessagesResponse = self.get_json(&path).await?;
+            let response: MessagesResponse = decode(request.send().await?).await?;
             messages.extend(response.data.iter().filter_map(normalize_message));
             match response.cursor.next {
                 Some(next) if !next.is_empty() => cursor = Some(next),
@@ -462,21 +462,9 @@ impl OpenCodeBackend for V2Http {
     }
 
     async fn prompt_async(&self, session_id: &str, _directory: &str, text: &str) -> Result<()> {
-        #[derive(serde::Serialize)]
-        struct Body<'a> {
-            prompt: Prompt<'a>,
-        }
-
-        #[derive(serde::Serialize)]
-        struct Prompt<'a> {
-            text: &'a str,
-        }
-
         self.post_json(
             &format!("/api/session/{session_id}/prompt"),
-            &Body {
-                prompt: Prompt { text },
-            },
+            &json!({ "text": text }),
         )
         .await
     }
@@ -495,12 +483,12 @@ impl OpenCodeBackend for V2Http {
     ) -> Result<()> {
         #[derive(serde::Serialize)]
         struct Body<'a> {
-            reply: &'a str,
+            decision: &'a str,
         }
         self.post_json(
             &format!("/api/session/{session_id}/permission/{request_id}/reply"),
             &Body {
-                reply: reply.as_str(),
+                decision: reply.as_str(),
             },
         )
         .await
@@ -538,20 +526,15 @@ impl OpenCodeBackend for V2Http {
         _directory: &str,
     ) -> Result<Option<HashSet<String>>> {
         let response: Value = self
-            .get_json(&format!("/api/session/{session_id}/question"))
+            .get_json(&format!("/api/session/{session_id}/form"))
             .await?;
         let ids = response
             .get("data")
             .and_then(Value::as_array)
-            .map(|questions| {
-                questions
+            .map(|forms| {
+                forms
                     .iter()
-                    .filter_map(|question| {
-                        question
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
+                    .filter_map(|form| form.get("id").and_then(Value::as_str).map(str::to_string))
                     .collect()
             })
             .unwrap_or_default();
@@ -566,31 +549,11 @@ impl OpenCodeBackend for V2Http {
         request: &QuestionRequest,
         answers: Vec<Vec<String>>,
     ) -> Result<()> {
-        let answers = answers
-            .into_iter()
-            .enumerate()
-            .map(|(index, values)| {
-                let question = request.questions.get(index);
-                values
-                    .into_iter()
-                    .map(|value| {
-                        question
-                            .and_then(|question| {
-                                question
-                                    .options
-                                    .iter()
-                                    .find(|option| option.value.as_deref() == Some(value.as_str()))
-                            })
-                            .map(|option| option.label.clone())
-                            .unwrap_or(value)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        let answer = form_answer_value(request, answers);
 
         self.post_json(
-            &format!("/api/session/{session_id}/question/{request_id}/reply"),
-            &json!({ "answers": answers }),
+            &format!("/api/session/{session_id}/form/{request_id}/reply"),
+            &json!({ "answer": answer }),
         )
         .await
     }
@@ -789,8 +752,8 @@ fn normalize_message(value: &Value) -> Option<MessageWithParts> {
 }
 
 fn part_from_value(value: &Value) -> Option<Part> {
-    match serde_json::from_value::<Part>(value.clone()) {
-        Ok(part) => Some(part),
+    let mut part = match serde_json::from_value::<Part>(value.clone()) {
+        Ok(part) => part,
         Err(_) => {
             let kind = value.get("type").and_then(Value::as_str)?.to_string();
             let mut extra = match value {
@@ -798,13 +761,26 @@ fn part_from_value(value: &Value) -> Option<Part> {
                 _ => return None,
             };
             extra.remove("type");
-            Some(Part {
+            Part {
                 kind,
                 extra,
                 ..Default::default()
-            })
+            }
+        }
+    };
+    if part.kind == "tool" {
+        if part.tool.is_none() {
+            part.tool = part.name.take();
+        }
+        if part.call_id.is_none() {
+            part.call_id = part
+                .extra
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
         }
     }
+    Some(part)
 }
 
 fn tokens_from_v2(value: &Value) -> MessageTokens {
@@ -854,6 +830,35 @@ pub fn normalize_v2_event(raw: RawEvent) -> AgentEvent {
                     AgentEvent::SessionUpdated(info)
                 }
             })
+            .unwrap_or(AgentEvent::Other(raw.event_type)),
+        "session.renamed" => data
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .map(|session_id| {
+                AgentEvent::SessionUpdated(SessionInfo {
+                    id: session_id.to_string(),
+                    title: data
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    ..Default::default()
+                })
+            })
+            .unwrap_or(AgentEvent::Other(raw.event_type)),
+        "session.model.selected" => data
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .map(|session_id| {
+                AgentEvent::SessionUpdated(SessionInfo {
+                    id: session_id.to_string(),
+                    model: data.get("model").and_then(session_model_from_v2),
+                    ..Default::default()
+                })
+            })
+            .unwrap_or(AgentEvent::Other(raw.event_type)),
+        "session.moved" => session_info_from_v2(data)
+            .map(AgentEvent::SessionUpdated)
             .unwrap_or(AgentEvent::Other(raw.event_type)),
         "session.deleted" => data
             .get("sessionID")
@@ -953,6 +958,20 @@ pub fn normalize_v2_event(raw: RawEvent) -> AgentEvent {
                 request_id,
             }
         }
+        "form.created" => question_request_from_form(data)
+            .map(AgentEvent::QuestionAsked)
+            .unwrap_or(AgentEvent::Other(raw.event_type)),
+        "form.replied" | "form.cancelled" => AgentEvent::QuestionReplied {
+            session_id: data
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            request_id: data
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        },
         other => AgentEvent::Other(other.to_string()),
     }
 }
@@ -997,6 +1016,140 @@ fn session_model_from_v2(model: &Value) -> Option<SessionModel> {
         id: model.get("id")?.as_str()?.to_string(),
         provider_id: model.get("providerID")?.as_str()?.to_string(),
     })
+}
+
+fn question_request_from_form(data: &Value) -> Option<QuestionRequest> {
+    let form = data.get("form").unwrap_or(data);
+    let id = form.get("id")?.as_str()?.to_string();
+    let session_id = form.get("sessionID")?.as_str()?.to_string();
+    let fields = form.get("fields")?.as_array()?;
+    let questions = fields
+        .iter()
+        .filter(|field| field.get("hidden").and_then(Value::as_bool) != Some(true))
+        .filter(|field| field.get("type").and_then(Value::as_str) != Some("external"))
+        .filter_map(question_from_form_field)
+        .collect::<Vec<_>>();
+    if questions.is_empty() {
+        return None;
+    }
+    Some(QuestionRequest {
+        id,
+        session_id,
+        questions,
+    })
+}
+
+fn question_from_form_field(field: &Value) -> Option<QuestionInfo> {
+    let key = field.get("key").and_then(Value::as_str)?.to_string();
+    let input_type = field
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("string")
+        .to_string();
+    let title = field
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.trim().is_empty());
+    let description = field
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|description| !description.trim().is_empty());
+    let question = match (title, description) {
+        (Some(title), Some(description)) => format!("{title}\n{description}"),
+        (Some(title), None) => title.to_string(),
+        (None, Some(description)) => description.to_string(),
+        (None, None) => key.clone(),
+    };
+    let options = field
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| {
+                    let label = option.get("label").and_then(Value::as_str)?;
+                    let value = option.get("value").and_then(Value::as_str).unwrap_or(label);
+                    Some(QuestionOption {
+                        label: label.to_string(),
+                        description: option
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        value: Some(value.to_string()),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Some(QuestionInfo {
+        question,
+        header: key.clone(),
+        options,
+        multiple: input_type == "multiselect",
+        custom: field
+            .get("custom")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        key: Some(key),
+        input_type: Some(input_type),
+    })
+}
+
+fn form_answer_value(request: &QuestionRequest, answers: Vec<Vec<String>>) -> Value {
+    let mut answer = serde_json::Map::new();
+    for (index, question) in request.questions.iter().enumerate() {
+        let Some(key) = question.key.as_deref() else {
+            continue;
+        };
+        let values = answers.get(index).cloned().unwrap_or_default();
+        let resolved = values
+            .iter()
+            .map(|value| resolve_option_value(question, value))
+            .collect::<Vec<_>>();
+        let value = if question.multiple || question.input_type.as_deref() == Some("multiselect") {
+            Value::Array(resolved.into_iter().map(Value::String).collect())
+        } else {
+            convert_scalar(
+                question.input_type.as_deref(),
+                resolved.into_iter().next().unwrap_or_default(),
+            )
+        };
+        answer.insert(key.to_string(), value);
+    }
+    Value::Object(answer)
+}
+
+fn resolve_option_value(question: &QuestionInfo, value: &str) -> String {
+    question
+        .options
+        .iter()
+        .find(|option| option.value.as_deref() == Some(value) || option.label == value)
+        .and_then(|option| option.value.clone())
+        .unwrap_or_else(|| value.to_string())
+}
+
+fn convert_scalar(input_type: Option<&str>, value: String) -> Value {
+    match input_type {
+        Some("number") => value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or(Value::String(value)),
+        Some("integer") => value
+            .trim()
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or(Value::String(value)),
+        Some("boolean") => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "y" | "1" => Value::Bool(true),
+            "false" | "no" | "n" | "0" => Value::Bool(false),
+            _ => Value::String(value),
+        },
+        _ => Value::String(value),
+    }
 }
 
 fn permission_request_from_v2(data: &Value) -> Option<PermissionRequest> {
@@ -1108,7 +1261,97 @@ mod tests {
     }
 
     #[test]
-    fn maps_v2_v1_permission_event() {
+    fn maps_v2_form_event_to_question() {
+        let raw = RawEvent {
+            event_type: "form.created".to_string(),
+            properties: json!({
+                "form": {
+                    "id": "frm_1",
+                    "sessionID": "ses_1",
+                    "title": "Choose an option",
+                    "fields": [
+                        {
+                            "key": "mode",
+                            "type": "string",
+                            "title": "Which mode?",
+                            "options": [
+                                {"value": "fast", "label": "Fast", "description": "Fast mode"},
+                                {"value": "safe", "label": "Safe"}
+                            ]
+                        },
+                        {
+                            "key": "hidden",
+                            "type": "string",
+                            "hidden": true
+                        }
+                    ]
+                }
+            }),
+        };
+        match normalize_v2_event(raw) {
+            AgentEvent::QuestionAsked(request) => {
+                assert_eq!(request.id, "frm_1");
+                assert_eq!(request.session_id, "ses_1");
+                assert_eq!(request.questions.len(), 1);
+                assert_eq!(request.questions[0].question, "Which mode?");
+                assert_eq!(request.questions[0].key.as_deref(), Some("mode"));
+                assert_eq!(
+                    request.questions[0].options[0].value.as_deref(),
+                    Some("fast")
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn maps_v2_form_reply_event() {
+        let raw = RawEvent {
+            event_type: "form.replied".to_string(),
+            properties: json!({
+                "id": "frm_1",
+                "sessionID": "ses_1",
+                "answer": {"mode": "fast"}
+            }),
+        };
+        match normalize_v2_event(raw) {
+            AgentEvent::QuestionReplied {
+                session_id,
+                request_id,
+            } => {
+                assert_eq!(session_id.as_deref(), Some("ses_1"));
+                assert_eq!(request_id, "frm_1");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalizes_v2_current_tool_part_fields() {
+        let message = normalize_message(&json!({
+            "id": "msg_1",
+            "type": "assistant",
+            "content": [{
+                "type": "tool",
+                "id": "call_1",
+                "name": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "ls"},
+                    "output": "file.txt"
+                }
+            }]
+        }))
+        .unwrap();
+
+        let part = &message.parts[0];
+        assert_eq!(part.kind, "tool");
+        assert_eq!(part.tool.as_deref(), Some("bash"));
+        assert_eq!(part.call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn normalizes_v2_v1_permission_event() {
         let raw = RawEvent {
             event_type: "permission.asked".to_string(),
             properties: json!({
@@ -1344,8 +1587,8 @@ mod integration_tests {
                 }),
             )
             .route(
-                "/api/health",
-                get(|| async { Json(json!({"healthy": true, "version": "test", "pid": 1})) }),
+                "/api/info",
+                get(|| async { Json(json!({"version": "test", "pid": 1, "urls": []})) }),
             )
             .route(
                 "/api/session/active",
@@ -1379,9 +1622,19 @@ mod integration_tests {
                 permission,
             )
             .route(
-                "/api/session/{session_id}/question/{request_id}/reply",
-                form,
-            );
+                "/api/session/{session_id}/form",
+                get(|| async {
+                    Json(json!({
+                        "data": [{
+                            "id": "que_1",
+                            "sessionID": "ses_1",
+                            "title": "Mode",
+                            "fields": []
+                        }]
+                    }))
+                }),
+            )
+            .route("/api/session/{session_id}/form/{form_id}/reply", form);
 
         (router, prompt_captured, form_captured, permission_captured)
     }
@@ -1470,19 +1723,22 @@ mod integration_tests {
 
         client.prompt_async("ses_1", "", "hello").await.unwrap();
         assert_eq!(
-            prompt_captured.lock().unwrap().as_ref().unwrap()["prompt"]["text"],
+            prompt_captured.lock().unwrap().as_ref().unwrap()["text"],
             "hello"
         );
 
         client.abort("ses_1", "").await.unwrap();
         client.compact_session("ses_1", "").await.unwrap();
 
+        let pending = client.pending_question_ids("ses_1", "").await.unwrap();
+        assert!(pending.unwrap().contains("que_1"));
+
         client
             .reply_permission("ses_1", "", "per_1", PermissionReply::Once)
             .await
             .unwrap();
         assert_eq!(
-            permission_captured.lock().unwrap().as_ref().unwrap()["reply"],
+            permission_captured.lock().unwrap().as_ref().unwrap()["decision"],
             "once"
         );
 
@@ -1514,8 +1770,8 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(
-            form_captured.lock().unwrap().as_ref().unwrap()["answers"][0][0],
-            "Fast"
+            form_captured.lock().unwrap().as_ref().unwrap()["answer"]["mode"],
+            "fast"
         );
 
         let mut stream = client.event_stream().await.unwrap();

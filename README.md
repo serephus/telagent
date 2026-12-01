@@ -11,8 +11,9 @@ It lets you:
 - answer opencode questions from Telegram.
 
 Both the opencode V1 and V2 HTTP APIs are supported behind an `OpenCodeBackend`
-trait. Set `opencode.backend = "v1"` or `"v2"`. The V1 adapter is the tested
-default for the currently installed opencode 1.15.10.
+trait. Set `opencode.backend = "v1"` or `"v2"`. The V2 adapter targets the
+current V2 server API (opencode 2.3 and newer); the V1 adapter targets the
+legacy V1 server API.
 
 ## How it works
 
@@ -33,7 +34,7 @@ need port forwarding.
 
 ## Requirements
 
-- opencode V1, for example `1.15.10` or newer.
+- opencode V1 or V2 (V2 tested with `2.3.0`).
 - A local opencode server reachable at `http://127.0.0.1:4096`.
 - Home Manager on NixOS if you want the provided module.
 - A Telegram bot token from [@BotFather](https://t.me/BotFather).
@@ -336,10 +337,12 @@ url = "http://127.0.0.1:4096"
 # password_file = "/run/secrets/opencode-server-password"
 ```
 
-The V2 adapter uses `/api/event`, `/api/session`, `/api/session/active`,
-`/api/session/{id}/message`, `/api/session/{id}/prompt`,
-`/api/session/{id}/interrupt`, `/api/session/{id}/compact`, permission replies,
-and question replies. Questions are mapped onto the Telegram question flow.
+The V2 adapter uses `/api/info`, `/api/event`, `/api/session`,
+`/api/session/active`, `/api/session/{id}/message`,
+`/api/session/{id}/prompt`, `/api/session/{id}/interrupt`,
+`/api/session/{id}/compact`, permission replies, and form replies. V2 replaced
+the question endpoints with forms; telagent maps each form field onto the
+Telegram question flow and converts the selected labels back into form values.
 
 Automatic V2 service discovery is available:
 

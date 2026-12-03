@@ -163,9 +163,10 @@ unbound session that stays in General/private; its notifications and reply
 targets appear there. Plain messages there are refused because there is no
 active session to choose — reply to a session message instead.
 
-There is no active session and no `/use`. Commands with a session target accept
-an explicit ID or the replied-to session; a direct message in a bound topic uses
-that topic's session. Everywhere else they error.
+There is no active session and no `/use`. Commands with a session target resolve
+from the topic-bound session, an explicit ID, and the replied-to session. All
+three are optional; if none is available or they point to different sessions,
+the command errors instead of guessing.
 
 `/bind` and `/unbind` apply to the whole chat; topics inherit the chat's binding.
 
@@ -175,14 +176,14 @@ General is the management and unbound-session area. The bot needs administrator
 rights with **Manage Topics** to create topics.
 
 - `/new [DIRECTORY] [PROMPT]` creates an unbound session in General. In a normal
-  topic it creates and binds a session to that topic instead.
+  topic it creates and binds a session to that topic, unless the topic is
+  already bound — then it refuses and keeps the existing session.
 - `/list` shows five newest sessions per page with a button per session.
   Tapping a session creates its forum topic if missing, or opens the existing
   one. Use `◀ Newer` / `Older ▶` to page.
 - `/topic ID` creates or opens a topic for a session. It accepts an explicit
-  session ID or a replied-to session; otherwise it errors. It requires a forum.
-- `/attach ID` binds the current topic to a session. In General it behaves like
-  `/topic`; in a private/non-forum chat it errors.
+  session ID, a replied-to session, or this topic's bound session; it errors if
+  they are missing or conflict. It requires a forum.
 - `/status` and `/help` work normally.
 - Plain messages are refused; use `/new`, `/list`, `/topic`, or reply to a
   session message.
@@ -191,16 +192,15 @@ Tapping an existing topic returns an **Open topic** URL button using
 `t.me/c/<chat>/<thread>`. Bots cannot force the client to navigate; the button
 does that when tapped.
 
-If the bot cannot create topics, create one manually and run `/new` or
-`/attach ID` inside it.
+If the bot cannot create topics, create one manually and run `/new` inside it.
 
 Sessions started outside Telegram have no conversation and no home area until
-you bind them with `/topic` or `/attach`. Unbound session notifications are sent
-to their home General/private chat. Closing a topic drops that session's queued
-notifications and suppresses further ones until the topic is reopened. If a
-topic is deleted, the next send fails; telagent unbinds the session and falls
-back to General. When an attached session is deleted, telagent closes its forum
-topic.
+you bind them with `/topic` or run `/new` in a manually created topic. Unbound
+session notifications are sent to their home General/private chat. Closing a
+topic drops that session's queued notifications and suppresses further ones
+until the topic is reopened. If a topic is deleted, the next send fails; telagent
+unbinds the session and falls back to General. When a bound session is deleted,
+telagent closes its forum topic.
 
 ## Telegram commands
 
@@ -212,7 +212,6 @@ topic.
 /model [PROVIDER/MODEL]
 /list
 /topic ID
-/attach ID
 /status
 /mute [ID]
 /unmute [ID]
@@ -230,10 +229,11 @@ is queued and retried with exponential backoff; `/retry [ID]` reschedules queued
 feedback for a session, and `/status` reports queue depth, backend health,
 event/retry counters, stale sessions, and the last delivery error.
 
-Commands with a session target use an explicit ID or the replied-to session.
-When sent as a reply they never fall back to a conversation session. For a
-direct message in a bound topic they use that topic's session. `/status` shows
-that session and reports pending requests for the conversation.
+Commands with a session target resolve from the topic-bound session, an
+explicit ID, and the replied-to session. All three are optional. If exactly one
+session is named, it is used. If none is named, or if they name different
+sessions, the command returns an error instead of guessing. `/status` shows the
+topic-bound session and reports pending requests for the conversation.
 
 `/list` lists sessions with buttons; use it to open a topic for a session.
 
@@ -259,8 +259,10 @@ multiple pastes, preferring user-message boundaries. Every part repeats the
 session title, ID, directory, and part number at the top. Individual messages
 larger than the limit are split at newline or character boundaries.
 
-`/new` creates a session. In a normal topic it binds that topic; in General or a
-private/non-forum chat it creates an unbound session that stays in that area.
+`/new` creates a session. In a normal topic it binds that topic, unless the
+topic is already bound — then it refuses and keeps the existing session. In
+General or a private/non-forum chat it creates an unbound session that stays in
+that area.
 Missing directories are created. Without a directory it uses the topic's current
 session directory, then `opencode.directory`, then the server default. Relative
 paths resolve against the topic or configured directory, and `~/` expands to

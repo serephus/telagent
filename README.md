@@ -160,7 +160,6 @@ and interact with the bot. An empty list relies on the pairing code alone.
 /model [PROVIDER/MODEL]
 /sessions
 /use ID
-/cancel
 /status
 /mute [ID]
 /unmute [ID]
@@ -180,9 +179,8 @@ session, and `/status` reports queue depth, backend health, event/retry counters
 stale sessions, and the last delivery error.
 
 Commands with a session target use an explicit ID or the replied-to session.
-When sent as a reply they never fall back to the active session. `/cancel` clears
-the active session selection; `/status` shows it with a `*` and reports pending
-requests.
+When sent as a reply they never fall back to the active session. `/status` shows
+the active session with a `*` and reports pending requests.
 
 `/export` uploads the entire session history to the configured cocoon pastebin
 and replies with the URL(s). It uses an explicit session ID, the replied-to

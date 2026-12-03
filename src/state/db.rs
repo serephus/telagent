@@ -1233,7 +1233,38 @@ fn initialize(db: &Database) -> Result<()> {
         let _ = write.open_table(NOTIFICATION_DEAD)?;
     }
     migrate_active_sessions(&write)?;
+    migrate_pending_requests(&write)?;
     write.commit()?;
+    Ok(())
+}
+
+fn migrate_pending_requests(write: &redb::WriteTransaction) -> Result<()> {
+    let mut updates = Vec::new();
+    {
+        let table = write.open_table(PENDING)?;
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let key = key.value().to_string();
+            let record: PendingRequest = decode(value.value())?;
+            let new_key = pending_key(
+                &record.request_id,
+                record.chat_id.unwrap_or(0),
+                record.thread_id,
+            );
+            if key != new_key {
+                updates.push((key, new_key, value.value().to_vec()));
+            }
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    let mut table = write.open_table(PENDING)?;
+    for (old_key, new_key, bytes) in updates {
+        table.remove(old_key.as_str())?;
+        table.insert(new_key.as_str(), bytes.as_slice())?;
+    }
     Ok(())
 }
 
@@ -1477,6 +1508,52 @@ mod tests {
         assert_eq!(
             db.conversation_for_session("ses_1").await.unwrap(),
             Some(conversation)
+        );
+    }
+
+    #[tokio::test]
+    async fn migrates_pending_request_keys_to_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        {
+            let db = Db::open(&path).unwrap();
+            db.run(|db| {
+                let write = db.begin_write()?;
+                {
+                    let mut table = write.open_table(PENDING)?;
+                    let record = PendingRequest {
+                        request_id: "per_1".to_string(),
+                        kind: "permission".to_string(),
+                        session_id: "ses_1".to_string(),
+                        chat_id: Some(1),
+                        thread_id: None,
+                        message_id: Some(10),
+                        payload: None,
+                        created_at: 0,
+                    };
+                    let key = format!("per_1{SEPARATOR}1");
+                    let bytes = encode(&record)?;
+                    table.insert(key.as_str(), bytes.as_slice())?;
+                }
+                write.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
     }
 

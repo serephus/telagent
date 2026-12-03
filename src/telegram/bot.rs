@@ -22,6 +22,7 @@ use crate::{
 pub type HandlerResult = ResponseResult<()>;
 
 const LIST_PAGE_SIZE: usize = 5;
+const MODEL_PAGE_SIZE: usize = 8;
 
 #[derive(Clone, Copy)]
 struct ChatTarget {
@@ -657,17 +658,9 @@ async fn handle_command(
                 }
             }
         }
-        "model" | "models" => {
-            handle_model_command(
-                bot,
-                state,
-                target,
-                parsed.raw_args,
-                reply_session_id,
-                is_reply,
-                conversation,
-            )
-            .await?;
+        "model" => {
+            handle_model_command(bot, state, target, reply_session_id, is_reply, conversation)
+                .await?;
         }
         "list" => {
             send_session_list(bot, state, target, 0, None).await?;
@@ -1016,7 +1009,6 @@ async fn handle_model_command(
     bot: &Bot,
     state: &AppState,
     target: ChatTarget,
-    raw_args: &str,
     reply_session_id: Option<&str>,
     is_reply: bool,
     conversation: Conversation,
@@ -1041,7 +1033,133 @@ async fn handle_model_command(
             return Ok(());
         }
     };
-    let directory = model_directory(state, session_id.as_deref()).await?;
+    send_model_list(bot, state, target, 0, session_id.as_deref(), None).await
+}
+
+async fn send_model_list(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    page: usize,
+    session_id: Option<&str>,
+    edit: Option<MessageId>,
+) -> Result<()> {
+    let directory = model_directory(state, session_id).await?;
+    let models = match state.backend.list_models(&directory).await {
+        Ok(models) => models,
+        Err(error) => {
+            let text = format!("Failed to list models: {error}");
+            if let Some(message_id) = edit {
+                bot.edit_message_text(target.chat_id, message_id, text)
+                    .link_preview_options(no_preview())
+                    .await?;
+            } else {
+                send(bot, target, text).await?;
+            }
+            return Ok(());
+        }
+    };
+    let current = match session_id {
+        Some(session_id) => state
+            .backend
+            .get_session(session_id)
+            .await?
+            .and_then(|session| session.model)
+            .map(|model| format!("{}/{}", model.provider_id, model.id)),
+        None => None,
+    };
+
+    let page_count = models.len().div_ceil(MODEL_PAGE_SIZE).max(1);
+    let page = page.min(page_count - 1);
+    let start = page * MODEL_PAGE_SIZE;
+    let end = (start + MODEL_PAGE_SIZE).min(models.len());
+    let session_arg = session_id.unwrap_or("-");
+
+    let mut rows = Vec::new();
+    for (offset, model) in models[start..end].iter().enumerate() {
+        let index = start + offset;
+        rows.push(vec![InlineKeyboardButton::callback(
+            model_button_label(model, current.as_deref()),
+            format!("ms:{page}:{index}:{session_arg}"),
+        )]);
+    }
+    if page > 0 || end < models.len() {
+        let mut row = Vec::new();
+        if page > 0 {
+            row.push(InlineKeyboardButton::callback(
+                "◀ Prev",
+                format!("mo:{}:{session_arg}", page - 1),
+            ));
+        }
+        if end < models.len() {
+            row.push(InlineKeyboardButton::callback(
+                "Next ▶",
+                format!("mo:{}:{session_arg}", page + 1),
+            ));
+        }
+        rows.push(row);
+    }
+
+    let mut text = String::from("Models");
+    if let Some(session_id) = session_id {
+        text.push_str(&format!("\nSession: {session_id}"));
+    }
+    text.push_str(&format!(
+        "\nCurrent model: {}",
+        current.as_deref().unwrap_or("unknown")
+    ));
+    if models.is_empty() {
+        text.push_str("\n\nNo models reported by the backend.");
+    } else {
+        text.push_str(&format!("\nPage {} of {}", page + 1, page_count));
+        text.push_str("\nTap a model to switch.");
+    }
+
+    let markup = InlineKeyboardMarkup::new(rows);
+    if let Some(message_id) = edit {
+        bot.edit_message_text(target.chat_id, message_id, text)
+            .reply_markup(markup)
+            .link_preview_options(no_preview())
+            .await?;
+    } else {
+        send_markup(bot, target, text, markup).await?;
+    }
+    Ok(())
+}
+
+fn model_button_label(model: &ModelInfo, current: Option<&str>) -> String {
+    let reference = model.reference();
+    let marker = if current == Some(reference.as_str()) {
+        "✓ "
+    } else {
+        ""
+    };
+    render::truncate(&format!("{marker}{reference}"), 60)
+}
+
+fn callback_session(raw: &str) -> Option<&str> {
+    (raw != "-").then_some(raw)
+}
+
+async fn switch_model_from_callback(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    page: usize,
+    index: usize,
+    session_id: Option<&str>,
+    edit: Option<MessageId>,
+) -> Result<()> {
+    let Some(session_id) = session_id else {
+        send(
+            bot,
+            target,
+            "No session target. Reply to a session message or run /model in a session topic.",
+        )
+        .await?;
+        return Ok(());
+    };
+    let directory = model_directory(state, Some(session_id)).await?;
     let models = match state.backend.list_models(&directory).await {
         Ok(models) => models,
         Err(error) => {
@@ -1049,90 +1167,31 @@ async fn handle_model_command(
             return Ok(());
         }
     };
-
-    let args = split_args(raw_args);
-    let Some(spec) = args.first() else {
-        let current = match &session_id {
-            Some(session_id) => state
-                .backend
-                .get_session(session_id)
-                .await?
-                .and_then(|session| session.model)
-                .map(|model| format!("{}/{}", model.provider_id, model.id)),
-            None => None,
-        };
-        let text = models_summary(&models, current.as_deref(), session_id.as_deref());
-        send_chunked_message(bot, state, target, &text).await?;
-        return Ok(());
-    };
-
-    let Some((provider_id, model_id)) = spec.split_once('/') else {
-        let matching = models
-            .iter()
-            .filter(|model| model.provider_id == *spec || model.model_id == *spec)
-            .collect::<Vec<_>>();
-        if matching.is_empty() {
-            send(
-                bot,
-                target,
-                format!("Unknown provider or model {spec}. Use /model to list providers."),
-            )
-            .await?;
-            return Ok(());
-        }
-        let text = models_list_message(spec, &matching);
-        send_chunked_message(bot, state, target, &text).await?;
-        return Ok(());
-    };
-
-    let Some(session_id) = session_id else {
+    let Some(model) = models.get(index) else {
         send(
             bot,
             target,
-            "No session target. Pass a session ID, reply to a session message, or run this in a bound topic.",
+            "That model is no longer available. Use /model to list models again.",
         )
         .await?;
         return Ok(());
     };
-
-    let known = models
-        .iter()
-        .find(|model| model.provider_id == provider_id && model.model_id == model_id);
-    if !models.is_empty() && known.is_none() {
-        send(
-            bot,
-            target,
-            format!("Unknown model {spec}. Use /model {provider_id} to list its models."),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let model = ModelRef {
-        provider_id: provider_id.to_string(),
-        model_id: model_id.to_string(),
+    let model_ref = ModelRef {
+        provider_id: model.provider_id.clone(),
+        model_id: model.model_id.clone(),
     };
     match state
         .backend
-        .switch_model(&session_id, &directory, &model)
+        .switch_model(session_id, &directory, &model_ref)
         .await
     {
         Ok(()) => {
-            let label = known
-                .map(|model| format!("{} ({})", model.model_name, model.reference()))
-                .unwrap_or_else(|| model.reference());
-            send(
-                bot,
-                target,
-                format!("Session {session_id} model switched to {label}."),
-            )
-            .await?;
+            send_model_list(bot, state, target, page, Some(session_id), edit).await?;
         }
         Err(error) => {
             send(bot, target, format!("Model switch failed: {error}")).await?;
         }
     }
-
     Ok(())
 }
 
@@ -1150,77 +1209,6 @@ async fn model_directory(state: &AppState, session_id: Option<&str>) -> Result<S
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default())
-}
-
-fn models_summary(models: &[ModelInfo], current: Option<&str>, session_id: Option<&str>) -> String {
-    let mut text = String::from("Models\n");
-    if let Some(session_id) = session_id {
-        text.push_str(&format!("Session: {session_id}\n"));
-    }
-    text.push_str(&format!(
-        "Current model: {}\n",
-        current.unwrap_or("unknown")
-    ));
-
-    let mut providers: Vec<(&str, &str, usize)> = Vec::new();
-    for model in models {
-        if let Some((_, _, count)) = providers
-            .iter_mut()
-            .find(|(provider_id, _, _)| *provider_id == model.provider_id.as_str())
-        {
-            *count += 1;
-        } else {
-            providers.push((model.provider_id.as_str(), model.provider_name.as_str(), 1));
-        }
-    }
-
-    if providers.is_empty() {
-        text.push_str("\nNo models reported by the backend.");
-        return text;
-    }
-
-    text.push_str("\nProviders:\n");
-    for (provider_id, provider_name, count) in providers {
-        let count = if count == 1 {
-            "1 model".to_string()
-        } else {
-            format!("{count} models")
-        };
-        if provider_name == provider_id {
-            text.push_str(&format!("- {provider_name} ({count})\n"));
-        } else {
-            text.push_str(&format!("- {provider_name} [{provider_id}] ({count})\n"));
-        }
-    }
-    text.push_str("\nUse /model PROVIDER to list models.\nUse /model PROVIDER/MODEL to switch.");
-    text
-}
-
-fn models_list_message(label: &str, models: &[&ModelInfo]) -> String {
-    let mut text = format!("Models for {label}\n");
-    for model in models {
-        text.push_str(&format!("\n{}", model.reference()));
-        if model.model_name != model.model_id {
-            text.push_str(&format!(" - {}", model.model_name));
-        }
-        if let Some(limit) = model.context_limit {
-            text.push_str(&format!(" (context {limit})"));
-        }
-    }
-    text.push_str("\n\nUse /model PROVIDER/MODEL to switch.");
-    text
-}
-
-async fn send_chunked_message(
-    bot: &Bot,
-    state: &AppState,
-    target: ChatTarget,
-    text: &str,
-) -> Result<()> {
-    for chunk in render::chunk_text(text, state.config.notify.max_telegram_chars) {
-        send(bot, target, chunk).await?;
-    }
-    Ok(())
 }
 
 async fn send_export_message(
@@ -1442,6 +1430,29 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
         }
         ["s"] => {
             send_session_list(bot, state, target, 0, None).await?;
+        }
+        ["mo", page, session] => {
+            send_model_list(
+                bot,
+                state,
+                target,
+                page.parse().unwrap_or(0),
+                callback_session(session),
+                callback_message_id(callback),
+            )
+            .await?;
+        }
+        ["ms", page, index, session] => {
+            switch_model_from_callback(
+                bot,
+                state,
+                target,
+                page.parse().unwrap_or(0),
+                index.parse().unwrap_or(0),
+                callback_session(session),
+                callback_message_id(callback),
+            )
+            .await?;
         }
         ["r", _] | ["u", _] => {
             send(bot, target, "Use /list and /topic.").await?;
@@ -2221,24 +2232,29 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_models_by_provider() {
-        let models = vec![
-            model("openai", "OpenAI", "gpt-5", "GPT-5"),
-            model("openai", "OpenAI", "gpt-4", "GPT-4"),
-            model("anthropic", "Anthropic", "claude", "Claude"),
-        ];
-        let text = models_summary(&models, Some("openai/gpt-5"), Some("ses_1"));
-        assert!(text.contains("Current model: openai/gpt-5"));
-        assert!(text.contains("- OpenAI [openai] (2 models)"));
-        assert!(text.contains("- Anthropic [anthropic] (1 model)"));
+    fn model_buttons_mark_the_current_model() {
+        let model = model("openai", "OpenAI", "gpt-5", "GPT-5");
+        assert_eq!(model_button_label(&model, None), "openai/gpt-5");
+        assert_eq!(
+            model_button_label(&model, Some("openai/gpt-5")),
+            "✓ openai/gpt-5"
+        );
+        assert_eq!(
+            model_button_label(&model, Some("anthropic/claude")),
+            "openai/gpt-5"
+        );
     }
 
     #[test]
-    fn lists_provider_models_with_references() {
-        let models = [model("openai", "OpenAI", "gpt-5", "GPT-5")];
-        let refs = models.iter().collect::<Vec<_>>();
-        let text = models_list_message("openai", &refs);
-        assert!(text.contains("openai/gpt-5 - GPT-5 (context 200000)"));
-        assert!(text.contains("/model PROVIDER/MODEL"));
+    fn model_callback_session_supports_missing_session() {
+        assert_eq!(callback_session("-"), None);
+        assert_eq!(callback_session("ses_1"), Some("ses_1"));
+    }
+
+    #[test]
+    fn model_callback_data_fits_telegram_limit() {
+        let session = "ses_0123456789abcdef0123456789abcdef";
+        let data = format!("ms:999:9999:{session}");
+        assert!(data.len() <= 64);
     }
 }

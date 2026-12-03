@@ -40,8 +40,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "model",
-        usage: "[PROVIDER/MODEL]",
-        description: "Show or switch the session model",
+        usage: "",
+        description: "List models and switch the session model",
     },
     CommandSpec {
         name: "list",

@@ -307,7 +307,7 @@ async fn handle_command(
                             }
                         }
                     }
-                    send(bot, chat_id, text).await?;
+                    send_linked(bot, state, chat_id, &session.session_id, "command", text).await?;
                 }
                 Err(error) => {
                     tracing::warn!(directory = %directory, %error, "failed to create session");
@@ -1097,13 +1097,24 @@ async fn send_feedback(
         .await
     {
         Ok(()) => {
-            send(bot, chat_id, format!("Sent to {session_id}.")).await?;
+            send_linked(
+                bot,
+                state,
+                chat_id,
+                session_id,
+                "feedback",
+                format!("Sent to {session_id}."),
+            )
+            .await?;
         }
         Err(error) => {
             state.db.enqueue_outbox(session_id, text).await?;
-            send(
+            send_linked(
                 bot,
+                state,
                 chat_id,
+                session_id,
+                "feedback",
                 format!(
                     "Could not deliver immediately ({error}). Queued and will retry when the session is available."
                 ),
@@ -1252,8 +1263,9 @@ fn resolve_directory(requested: &str, base: &str) -> PathBuf {
     }
 }
 
-async fn send(bot: &Bot, chat_id: ChatId, text: impl Into<String>) -> Result<()> {
-    bot.send_message(chat_id, text.into())
+async fn send_message(bot: &Bot, chat_id: ChatId, text: impl Into<String>) -> Result<Message> {
+    Ok(bot
+        .send_message(chat_id, text.into())
         .link_preview_options(LinkPreviewOptions {
             is_disabled: true,
             url: None,
@@ -1261,7 +1273,36 @@ async fn send(bot: &Bot, chat_id: ChatId, text: impl Into<String>) -> Result<()>
             prefer_large_media: false,
             show_above_text: false,
         })
-        .await?;
+        .await?)
+}
+
+async fn send(bot: &Bot, chat_id: ChatId, text: impl Into<String>) -> Result<()> {
+    send_message(bot, chat_id, text).await?;
+    Ok(())
+}
+
+async fn send_linked(
+    bot: &Bot,
+    state: &AppState,
+    chat_id: ChatId,
+    session_id: &str,
+    kind: &str,
+    text: impl Into<String>,
+) -> Result<()> {
+    let message = send_message(bot, chat_id, text).await?;
+    if let Err(error) = state
+        .db
+        .store_telegram_message(chat_id.0, message.id.0, session_id, kind)
+        .await
+    {
+        tracing::warn!(
+            chat_id = chat_id.0,
+            message_id = message.id.0,
+            session_id,
+            %error,
+            "failed to link telegram message to session"
+        );
+    }
     Ok(())
 }
 

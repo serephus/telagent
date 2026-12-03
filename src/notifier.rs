@@ -563,11 +563,7 @@ fn request_is_pending(
 type NotificationMarkup = Vec<Vec<(String, String)>>;
 
 fn completion_markup(session_id: &str) -> NotificationMarkup {
-    vec![vec![
-        ("Reply".to_string(), format!("r:{session_id}")),
-        ("Mute".to_string(), format!("m:{session_id}")),
-        ("Sessions".to_string(), "s".to_string()),
-    ]]
+    vec![vec![("Mute".to_string(), format!("m:{session_id}"))]]
 }
 
 fn permission_markup(request_id: &str) -> NotificationMarkup {

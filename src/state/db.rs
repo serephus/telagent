@@ -609,37 +609,6 @@ impl Db {
         .await
     }
 
-    pub async fn set_active_session(&self, chat_id: i64, session_id: &str) -> Result<()> {
-        let key = active_session_key(chat_id);
-        let session_id = session_id.to_string();
-        self.run(move |db| {
-            let write = db.begin_write()?;
-            {
-                let mut table = write.open_table(KV)?;
-                table.insert(key.as_str(), session_id.as_bytes())?;
-            }
-            write.commit()?;
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn active_session(&self, chat_id: i64) -> Result<Option<String>> {
-        let key = active_session_key(chat_id);
-        self.run(move |db| {
-            let read = db.begin_read()?;
-            let table = read.open_table(KV)?;
-            match table.get(key.as_str())? {
-                Some(value) => Ok(Some(
-                    String::from_utf8(value.value().to_vec())
-                        .context("active session is not valid UTF-8")?,
-                )),
-                None => Ok(None),
-            }
-        })
-        .await
-    }
-
     pub async fn pending_request_count(&self, chat_id: i64) -> Result<usize> {
         self.run(move |db| {
             let read = db.begin_read()?;
@@ -1332,10 +1301,6 @@ fn telegram_message_key(chat_id: i64, message_id: i32) -> String {
 
 fn pending_key(request_id: &str, chat_id: i64) -> String {
     format!("{request_id}{SEPARATOR}{chat_id}")
-}
-
-fn active_session_key(chat_id: i64) -> String {
-    format!("active_session:{chat_id}")
 }
 
 fn conversation_key(chat_id: i64, thread_id: Option<i32>) -> String {

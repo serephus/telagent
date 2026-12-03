@@ -1,3 +1,5 @@
 pub mod db;
 
-pub use db::{Db, NewNotification, NotificationOutboxItem, PendingRequest, SessionRecord, now};
+pub use db::{
+    Conversation, Db, NewNotification, NotificationOutboxItem, PendingRequest, SessionRecord, now,
+};

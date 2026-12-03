@@ -31,12 +31,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "new",
         usage: "[DIRECTORY] [PROMPT]",
-        description: "Start a new session with an optional prompt",
+        description: "Start a new session for this chat or topic",
     },
     CommandSpec {
         name: "compact",
         usage: "[ID]",
-        description: "Compact the active session context",
+        description: "Compact a session context",
     },
     CommandSpec {
         name: "model",
@@ -44,19 +44,9 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Show or switch the session model",
     },
     CommandSpec {
-        name: "sessions",
-        usage: "",
-        description: "List recent sessions",
-    },
-    CommandSpec {
-        name: "use",
-        usage: "ID",
-        description: "Select the active session",
-    },
-    CommandSpec {
         name: "status",
         usage: "",
-        description: "Show bound sessions and state",
+        description: "Show this conversation and bot state",
     },
     CommandSpec {
         name: "mute",
@@ -101,7 +91,7 @@ pub fn help_text() -> String {
         }
         text.push('\n');
     }
-    text.push_str("\nReply to a notification to send feedback.");
+    text.push_str("\nReply to a session message to send feedback.");
     text
 }
 

@@ -179,8 +179,8 @@ rights with **Manage Topics** to create topics.
   topic it creates and binds a session to that topic, unless the topic is
   already bound — then it refuses and keeps the existing session.
 - `/list` shows five newest sessions per page with a button per session.
-  Tapping a session creates its forum topic if missing, or opens the existing
-  one. Use `◀ Newer` / `Older ▶` to page.
+  Tapping a session removes the list and sends the topic link, creating the
+  forum topic if missing. Use `◀ Newer` / `Older ▶` to page.
 - `/topic ID` creates or opens a topic for a session. It accepts an explicit
   session ID, a replied-to session, or this topic's bound session; it errors if
   they are missing or conflict. It requires a forum.
@@ -190,7 +190,7 @@ rights with **Manage Topics** to create topics.
 
 Tapping an existing topic returns an **Open topic** URL button using
 `t.me/c/<chat>/<thread>`. Bots cannot force the client to navigate; the button
-does that when tapped.
+does that when tapped. The button is removed after one minute.
 
 If the bot cannot create topics, create one manually and run `/new` inside it.
 
@@ -220,6 +220,10 @@ telagent closes its forum topic.
 /retry [ID]
 /help
 ```
+
+Command messages are deleted after the bot finishes handling them. Picker
+messages from `/list` and `/model` are deleted when a session or model button is
+selected; pagination keeps the picker open.
 
 Reply to any session message (notifications, "Started session ..." replies, and
 feedback acknowledgements) to send feedback to that session. Replies never fall
@@ -282,7 +286,8 @@ topic's session for a direct message in a bound topic.
 
 `/model` lists the available models as buttons with pagination, like `/list`.
 Tap a model to switch the replied-to session, or the topic's session for a
-direct message. The current model is marked with a check for the selected
+direct message. Selecting a model removes the picker and replies with a
+confirmation. The current model is marked with a check for the selected
 session. `/model` takes no arguments. The switch applies from the next model
 call onward. Both the V1 and V2 backends are supported; the V1 backend records
 the switch by sending a synthetic no-reply prompt that carries the selected

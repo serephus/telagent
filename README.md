@@ -27,7 +27,7 @@ telagent (Rust + teloxide)
    v
 local opencode server (127.0.0.1:4096)
    |
-   +-- redb state: bindings, sessions, pending requests, outbox
+   +-- redb state: bindings, conversations, sessions, pending requests, outbox
 ```
 
 telagent runs as a user service. It does not open a public port and does not

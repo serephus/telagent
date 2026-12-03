@@ -567,6 +567,7 @@ impl Db {
                 let mut conversations = write.open_table(CONVERSATIONS)?;
                 let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
                 let mut homes = write.open_table(SESSION_HOMES)?;
+                let mut messages = write.open_table(TELEGRAM_MESSAGES)?;
                 if let Some(value) = conversations.get(conversation_key.as_str())? {
                     let previous = String::from_utf8(value.value().to_vec())
                         .context("conversation session is not valid UTF-8")?;
@@ -576,6 +577,16 @@ impl Db {
                 let bytes = encode(&conversation)?;
                 sessions.insert(session_id.as_str(), bytes.as_slice())?;
                 homes.insert(session_id.as_str(), conversation.chat_id)?;
+                if let Some(thread_id) = conversation.thread_id {
+                    let root_key = telegram_message_key(conversation.chat_id, thread_id);
+                    let root = TelegramMessageRecord {
+                        session_id: session_id.clone(),
+                        kind: "topic".to_string(),
+                        created_at: now(),
+                    };
+                    let bytes = encode(&root)?;
+                    messages.insert(root_key.as_str(), bytes.as_slice())?;
+                }
             }
             write.commit()?;
             Ok(())
@@ -696,6 +707,20 @@ impl Db {
                     };
                     if matches {
                         conversations.remove(key.as_str())?;
+                    }
+                    if let Some(thread_id) = conversation.thread_id {
+                        let root_key = telegram_message_key(conversation.chat_id, thread_id);
+                        let mut messages = write.open_table(TELEGRAM_MESSAGES)?;
+                        let matches = match messages.get(root_key.as_str())? {
+                            Some(value) => {
+                                decode::<TelegramMessageRecord>(value.value())?.session_id
+                                    == session_id
+                            }
+                            None => false,
+                        };
+                        if matches {
+                            messages.remove(root_key.as_str())?;
+                        }
                     }
                 }
             }
@@ -1329,7 +1354,52 @@ fn initialize(db: &Database) -> Result<()> {
     migrate_active_sessions(&write)?;
     migrate_pending_requests(&write)?;
     migrate_session_homes(&write)?;
+    migrate_conversation_roots(&write)?;
     write.commit()?;
+    Ok(())
+}
+
+fn migrate_conversation_roots(write: &redb::WriteTransaction) -> Result<()> {
+    let mut roots = Vec::new();
+    {
+        let conversations = write.open_table(CONVERSATIONS)?;
+        let sessions = write.open_table(SESSION_CONVERSATIONS)?;
+        for entry in sessions.iter()? {
+            let (session_id, value) = entry?;
+            let session_id = session_id.value().to_string();
+            let conversation: Conversation = decode(value.value())?;
+            let Some(thread_id) = conversation.thread_id else {
+                continue;
+            };
+            let key = conversation_key(conversation.chat_id, Some(thread_id));
+            let matches = match conversations.get(key.as_str())? {
+                Some(value) => {
+                    std::str::from_utf8(value.value())
+                        .context("conversation session is not valid UTF-8")?
+                        == session_id
+                }
+                None => false,
+            };
+            if matches {
+                roots.push((conversation.chat_id, thread_id, session_id));
+            }
+        }
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
+
+    let mut messages = write.open_table(TELEGRAM_MESSAGES)?;
+    for (chat_id, thread_id, session_id) in roots {
+        let root_key = telegram_message_key(chat_id, thread_id);
+        let root = TelegramMessageRecord {
+            session_id,
+            kind: "topic".to_string(),
+            created_at: now(),
+        };
+        let bytes = encode(&root)?;
+        messages.insert(root_key.as_str(), bytes.as_slice())?;
+    }
     Ok(())
 }
 
@@ -1563,6 +1633,36 @@ mod tests {
             db.conversation_for_session("ses_1").await.unwrap(),
             Some(conversation)
         );
+        assert_eq!(
+            db.session_for_telegram_message(7, 42).await.unwrap(),
+            Some("ses_1".to_string())
+        );
+
+        db.clear_session_conversation("ses_1").await.unwrap();
+        assert_eq!(db.conversation_session(conversation).await.unwrap(), None);
+        assert_eq!(db.session_for_telegram_message(7, 42).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn rebinding_a_topic_updates_the_root_message_link() {
+        let (_dir, db) = temp_db().await;
+        let conversation = Conversation {
+            chat_id: 7,
+            thread_id: Some(42),
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        db.set_conversation_session(conversation, "ses_2")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.session_for_telegram_message(7, 42).await.unwrap(),
+            Some("ses_2".to_string())
+        );
+
+        db.clear_session_conversation("ses_2").await.unwrap();
+        assert_eq!(db.session_for_telegram_message(7, 42).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1710,6 +1810,42 @@ mod tests {
         assert_eq!(
             db.conversation_for_session("ses_1").await.unwrap(),
             Some(conversation)
+        );
+    }
+
+    #[tokio::test]
+    async fn migrates_topic_root_message_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        {
+            let db = Db::open(&path).unwrap();
+            db.run(|db| {
+                let write = db.begin_write()?;
+                {
+                    let conversation = Conversation {
+                        chat_id: 7,
+                        thread_id: Some(42),
+                    };
+                    let mut conversations = write.open_table(CONVERSATIONS)?;
+                    conversations.insert(
+                        conversation_key(conversation.chat_id, conversation.thread_id).as_str(),
+                        b"ses_1".as_slice(),
+                    )?;
+                    let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
+                    let bytes = encode(&conversation)?;
+                    sessions.insert("ses_1", bytes.as_slice())?;
+                }
+                write.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            db.session_for_telegram_message(7, 42).await.unwrap(),
+            Some("ses_1".to_string())
         );
     }
 

@@ -63,6 +63,8 @@ pub struct PendingRequest {
     pub kind: String,
     pub session_id: String,
     pub chat_id: Option<i64>,
+    #[serde(default)]
+    pub thread_id: Option<i32>,
     pub message_id: Option<i32>,
     pub payload: Option<String>,
     #[serde(default)]
@@ -85,6 +87,8 @@ pub struct OutboxItem {
 pub struct NotificationOutboxItem {
     pub key: String,
     pub chat_id: i64,
+    #[serde(default)]
+    pub thread_id: Option<i32>,
     pub session_id: String,
     pub message_id: String,
     pub kind: String,
@@ -102,6 +106,7 @@ pub struct NotificationOutboxItem {
 
 pub struct NewNotification<'a> {
     pub chat_id: i64,
+    pub thread_id: Option<i32>,
     pub session_id: &'a str,
     pub message_id: &'a str,
     pub kind: &'a str,
@@ -113,6 +118,8 @@ pub struct NewNotification<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeadNotification {
     pub chat_id: i64,
+    #[serde(default)]
+    pub thread_id: Option<i32>,
     pub session_id: String,
     pub message_id: String,
     pub kind: String,
@@ -609,7 +616,7 @@ impl Db {
         .await
     }
 
-    pub async fn pending_request_count(&self, chat_id: i64) -> Result<usize> {
+    pub async fn pending_request_count(&self, conversation: Conversation) -> Result<usize> {
         self.run(move |db| {
             let read = db.begin_read()?;
             let table = read.open_table(PENDING)?;
@@ -617,7 +624,9 @@ impl Db {
             for entry in table.iter()? {
                 let (_, value) = entry?;
                 let record: PendingRequest = decode(value.value())?;
-                if record.chat_id == Some(chat_id) {
+                if record.chat_id == Some(conversation.chat_id)
+                    && record.thread_id == conversation.thread_id
+                {
                     count += 1;
                 }
             }
@@ -674,12 +683,14 @@ impl Db {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_pending_request(
         &self,
         request_id: &str,
         kind: &str,
         session_id: &str,
         chat_id: Option<i64>,
+        thread_id: Option<i32>,
         message_id: Option<i32>,
         payload: Option<&str>,
     ) -> Result<()> {
@@ -697,6 +708,7 @@ impl Db {
                     kind,
                     session_id,
                     chat_id: Some(chat_id),
+                    thread_id,
                     message_id,
                     payload,
                     created_at: now(),
@@ -970,6 +982,7 @@ impl Db {
     ) -> Result<(String, bool)> {
         let NewNotification {
             chat_id,
+            thread_id,
             session_id,
             message_id,
             kind,
@@ -981,6 +994,7 @@ impl Db {
         let item = NotificationOutboxItem {
             key: key.clone(),
             chat_id,
+            thread_id,
             session_id: session_id.to_string(),
             message_id: message_id.to_string(),
             kind: kind.to_string(),
@@ -1130,6 +1144,7 @@ impl Db {
     ) -> Result<()> {
         let record = DeadNotification {
             chat_id: item.chat_id,
+            thread_id: item.thread_id,
             session_id: item.session_id.clone(),
             message_id: item.message_id.clone(),
             kind: item.kind.clone(),
@@ -1514,6 +1529,7 @@ mod tests {
         let (key, created) = db
             .enqueue_notification(NewNotification {
                 chat_id: 1,
+                thread_id: None,
                 session_id: "ses_1",
                 message_id: "msg_1",
                 kind: "completion",
@@ -1527,6 +1543,7 @@ mod tests {
         let (same_key, created) = db
             .enqueue_notification(NewNotification {
                 chat_id: 1,
+                thread_id: None,
                 session_id: "ses_1",
                 message_id: "msg_1",
                 kind: "completion",
@@ -1560,6 +1577,7 @@ mod tests {
         let (_dir, db) = temp_db().await;
         db.enqueue_notification(NewNotification {
             chat_id: 1,
+            thread_id: None,
             session_id: "",
             message_id: "system:1",
             kind: "system",
@@ -1571,6 +1589,7 @@ mod tests {
         .unwrap();
         db.enqueue_notification(NewNotification {
             chat_id: 1,
+            thread_id: None,
             session_id: "ses_1",
             message_id: "msg_1",
             kind: "completion",
@@ -1593,6 +1612,7 @@ mod tests {
         let item = NotificationOutboxItem {
             key: "key".to_string(),
             chat_id: 1,
+            thread_id: None,
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             kind: "completion".to_string(),
@@ -1634,13 +1654,47 @@ mod tests {
     #[tokio::test]
     async fn pending_requests_are_scoped_per_chat() {
         let (_dir, db) = temp_db().await;
-        db.add_pending_request("per_1", "permission", "ses_1", Some(1), Some(10), None)
-            .await
-            .unwrap();
-        db.add_pending_request("per_1", "permission", "ses_1", Some(2), Some(20), None)
-            .await
-            .unwrap();
+        db.add_pending_request(
+            "per_1",
+            "permission",
+            "ses_1",
+            Some(1),
+            None,
+            Some(10),
+            None,
+        )
+        .await
+        .unwrap();
+        db.add_pending_request(
+            "per_1",
+            "permission",
+            "ses_1",
+            Some(2),
+            None,
+            Some(20),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(db.list_pending_requests().await.unwrap().len(), 2);
+        assert_eq!(
+            db.pending_request_count(Conversation {
+                chat_id: 1,
+                thread_id: None,
+            })
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.pending_request_count(Conversation {
+                chat_id: 1,
+                thread_id: Some(5),
+            })
+            .await
+            .unwrap(),
+            0
+        );
 
         assert!(
             db.get_pending_request_for_chat("per_1", 1)

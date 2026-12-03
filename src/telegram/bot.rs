@@ -436,7 +436,7 @@ async fn handle_command(
         }
         "status" => {
             let conversation_session = state.db.conversation_session(conversation).await?;
-            let pending = state.db.pending_request_count(chat_id.0).await?;
+            let pending = state.db.pending_request_count(conversation).await?;
             let mut text = match &conversation_session {
                 Some(session_id) => {
                     match state.db.get_session(&state.instance_id, session_id).await? {

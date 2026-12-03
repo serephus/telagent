@@ -232,8 +232,10 @@ event/retry counters, stale sessions, and the last delivery error.
 Commands with a session target resolve from the topic-bound session, an
 explicit ID, and the replied-to session. All three are optional. If exactly one
 session is named, it is used. If none is named, or if they name different
-sessions, the command returns an error instead of guessing. `/status` shows the
-topic-bound session and reports pending requests for the conversation.
+sessions, the command returns an error instead of guessing. A reply to a message
+that is not linked to a session also errors instead of falling back to the
+topic. `/status` shows the topic-bound session and reports pending requests for
+the conversation.
 
 `/list` lists sessions with buttons; use it to open a topic for a session.
 

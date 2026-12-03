@@ -78,6 +78,21 @@ fn chat_is_forum(chat: &Chat) -> bool {
     }
 }
 
+fn topic_root_reply(message: &Message) -> Option<&Message> {
+    let reply = message.reply_to_message()?;
+    // Telegram synthesizes a reply to the topic's root service message for
+    // every message posted in a forum topic. That is not a user reply.
+    message
+        .thread_id
+        .is_some_and(|thread| thread.0 == reply.id)
+        .then_some(reply)
+}
+
+fn is_effective_reply(message: &Message, reply_session_id: Option<&str>) -> bool {
+    message.reply_to_message().is_some()
+        && (topic_root_reply(message).is_none() || reply_session_id.is_some())
+}
+
 struct ParsedCommand<'a> {
     command: &'a str,
     args: Vec<&'a str>,
@@ -166,6 +181,7 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
             }
             None => None,
         };
+        let is_reply = is_effective_reply(message, reply_session_id.as_deref());
         handle_command(
             bot,
             state,
@@ -173,6 +189,7 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
             &parsed,
             bound,
             reply_session_id.as_deref(),
+            is_reply,
             target,
             conversation,
         )
@@ -223,13 +240,15 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
             return Ok(());
         }
 
-        send(
-            bot,
-            target,
-            "That message isn't linked to a session. Reply to a session message, or use /list and /topic.",
-        )
-        .await?;
-        return Ok(());
+        if topic_root_reply(message).is_none() {
+            send(
+                bot,
+                target,
+                "That message isn't linked to a session. Reply to a session message, or use /list and /topic.",
+            )
+            .await?;
+            return Ok(());
+        }
     }
 
     if target.is_management() {
@@ -434,6 +453,7 @@ async fn handle_command(
     parsed: &ParsedCommand<'_>,
     bound: bool,
     reply_session_id: Option<&str>,
+    is_reply: bool,
     target: ChatTarget,
     conversation: Conversation,
 ) -> Result<()> {
@@ -588,6 +608,7 @@ async fn handle_command(
                 conversation,
                 args.first().copied(),
                 reply_session_id,
+                is_reply,
             )
             .await?
             else {
@@ -616,6 +637,7 @@ async fn handle_command(
                 conversation,
                 args.first().copied(),
                 reply_session_id,
+                is_reply,
             )
             .await?
             else {
@@ -642,6 +664,7 @@ async fn handle_command(
                 target,
                 parsed.raw_args,
                 reply_session_id,
+                is_reply,
                 conversation,
             )
             .await?;
@@ -769,6 +792,7 @@ async fn handle_command(
                 conversation,
                 args.first().copied(),
                 reply_session_id,
+                is_reply,
             )
             .await?
             else {
@@ -794,6 +818,7 @@ async fn handle_command(
                 conversation,
                 args.first().copied(),
                 reply_session_id,
+                is_reply,
             )
             .await?
             else {
@@ -819,6 +844,7 @@ async fn handle_command(
                 target,
                 parsed.raw_args,
                 reply_session_id,
+                is_reply,
                 conversation,
             )
             .await?;
@@ -831,6 +857,7 @@ async fn handle_command(
                 conversation,
                 args.first().copied(),
                 reply_session_id,
+                is_reply,
             )
             .await?
             else {
@@ -862,6 +889,7 @@ async fn export_history(
     target: ChatTarget,
     raw_args: &str,
     reply_session_id: Option<&str>,
+    is_reply: bool,
     conversation: Conversation,
 ) -> Result<()> {
     let options = match parse_export_args(raw_args) {
@@ -889,6 +917,7 @@ async fn export_history(
         conversation,
         session_id.as_deref(),
         reply_session_id,
+        is_reply,
     )
     .await?
     else {
@@ -989,17 +1018,29 @@ async fn handle_model_command(
     target: ChatTarget,
     raw_args: &str,
     reply_session_id: Option<&str>,
+    is_reply: bool,
     conversation: Conversation,
 ) -> Result<()> {
-    let session_id =
-        match resolve_session_target(state, conversation, None, reply_session_id).await? {
-            SessionTargetResolution::Resolved(session_id) => Some(session_id),
-            SessionTargetResolution::Missing => None,
-            SessionTargetResolution::Conflict(candidates) => {
-                send(bot, target, conflict_message(&candidates)).await?;
-                return Ok(());
-            }
-        };
+    let session_id = match resolve_session_target(
+        state,
+        conversation,
+        None,
+        reply_session_id,
+        is_reply,
+    )
+    .await?
+    {
+        SessionTargetResolution::Resolved(session_id) => Some(session_id),
+        SessionTargetResolution::Missing => None,
+        SessionTargetResolution::UnlinkedReply => {
+            send_unlinked_reply(bot, target).await?;
+            return Ok(());
+        }
+        SessionTargetResolution::Conflict(candidates) => {
+            send(bot, target, conflict_message(&candidates)).await?;
+            return Ok(());
+        }
+    };
     let directory = model_directory(state, session_id.as_deref()).await?;
     let models = match state.backend.list_models(&directory).await {
         Ok(models) => models,
@@ -1048,7 +1089,7 @@ async fn handle_model_command(
         send(
             bot,
             target,
-            "No session target. Use an explicit ID, reply to a session message, or run this in a bound topic.",
+            "No session target. Pass a session ID, reply to a session message, or run this in a bound topic.",
         )
         .await?;
         return Ok(());
@@ -1668,6 +1709,7 @@ async fn answer_pending_question(
 enum SessionTargetResolution {
     Resolved(String),
     Missing,
+    UnlinkedReply,
     Conflict(Vec<(&'static str, String)>),
 }
 
@@ -1675,7 +1717,11 @@ fn resolve_targets(
     topic: Option<&str>,
     explicit: Option<&str>,
     reply: Option<&str>,
+    is_reply: bool,
 ) -> SessionTargetResolution {
+    if is_reply && reply.is_none() {
+        return SessionTargetResolution::UnlinkedReply;
+    }
     let mut candidates = Vec::new();
     if let Some(session_id) = topic {
         candidates.push(("topic", session_id));
@@ -1708,9 +1754,10 @@ async fn resolve_session_target(
     conversation: Conversation,
     explicit: Option<&str>,
     reply: Option<&str>,
+    is_reply: bool,
 ) -> Result<SessionTargetResolution> {
     let topic = state.db.conversation_session(conversation).await?;
-    Ok(resolve_targets(topic.as_deref(), explicit, reply))
+    Ok(resolve_targets(topic.as_deref(), explicit, reply, is_reply))
 }
 
 async fn require_session_target(
@@ -1720,16 +1767,21 @@ async fn require_session_target(
     conversation: Conversation,
     explicit: Option<&str>,
     reply: Option<&str>,
+    is_reply: bool,
 ) -> Result<Option<String>> {
-    match resolve_session_target(state, conversation, explicit, reply).await? {
+    match resolve_session_target(state, conversation, explicit, reply, is_reply).await? {
         SessionTargetResolution::Resolved(session_id) => Ok(Some(session_id)),
         SessionTargetResolution::Missing => {
             send(
                 bot,
                 target,
-                "No session target. Use an explicit ID, reply to a session message, or run this in a bound topic.",
+                "No session target. Pass a session ID, reply to a session message, or run this in a bound topic.",
             )
             .await?;
+            Ok(None)
+        }
+        SessionTargetResolution::UnlinkedReply => {
+            send_unlinked_reply(bot, target).await?;
             Ok(None)
         }
         SessionTargetResolution::Conflict(candidates) => {
@@ -1745,6 +1797,15 @@ fn conflict_message(candidates: &[(&'static str, String)]) -> String {
         message.push_str(&format!("\n- {source}: {session_id}"));
     }
     message
+}
+
+async fn send_unlinked_reply(bot: &Bot, target: ChatTarget) -> Result<()> {
+    send(
+        bot,
+        target,
+        "This reply isn't linked to a session. Reply to a session message or pass a session ID.",
+    )
+    .await
 }
 
 fn resolve_directory(requested: &str, base: &str) -> PathBuf {
@@ -1940,41 +2001,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detects_the_synthetic_topic_root_reply() {
+        let json = r#"{
+            "chat":{"id":-1001847508954,"is_forum":true,"title":"twest","type":"supergroup"},
+            "date":1675229140,
+            "from":{"first_name":"u","id":1,"is_bot":false},
+            "is_topic_message":true,
+            "message_id":5,
+            "message_thread_id":4,
+            "reply_to_message":{
+                "chat":{"id":-1001847508954,"is_forum":true,"title":"twest","type":"supergroup"},
+                "date":1675229139,
+                "forum_topic_created":{"icon_color":9367192,"name":"topic"},
+                "from":{"first_name":"u","id":1,"is_bot":false},
+                "is_topic_message":true,
+                "message_id":4,
+                "message_thread_id":4
+            },
+            "text":"hello"
+        }"#;
+        let message: Message = serde_json::from_str(json).unwrap();
+        assert!(topic_root_reply(&message).is_some());
+        assert!(!is_effective_reply(&message, None));
+        assert!(is_effective_reply(&message, Some("ses_1")));
+    }
+
+    #[test]
+    fn keeps_real_replies_to_topic_messages() {
+        let json = r#"{
+            "chat":{"id":-1001847508954,"is_forum":true,"title":"twest","type":"supergroup"},
+            "date":1675229140,
+            "from":{"first_name":"u","id":1,"is_bot":false},
+            "is_topic_message":true,
+            "message_id":5,
+            "message_thread_id":4,
+            "reply_to_message":{
+                "chat":{"id":-1001847508954,"is_forum":true,"title":"twest","type":"supergroup"},
+                "date":1675229139,
+                "from":{"first_name":"u","id":1,"is_bot":false},
+                "is_topic_message":true,
+                "message_id":3,
+                "message_thread_id":4,
+                "text":"earlier"
+            },
+            "text":"hello"
+        }"#;
+        let message: Message = serde_json::from_str(json).unwrap();
+        assert!(topic_root_reply(&message).is_none());
+        assert_eq!(message.reply_to_message().map(|reply| reply.id.0), Some(3));
+        assert!(is_effective_reply(&message, None));
+    }
+
+    #[test]
     fn resolves_a_single_session_target() {
         assert_eq!(
-            resolve_targets(Some("ses_topic"), None, None),
+            resolve_targets(Some("ses_topic"), None, None, false),
             SessionTargetResolution::Resolved("ses_topic".to_string())
         );
         assert_eq!(
-            resolve_targets(None, Some("ses_explicit"), None),
+            resolve_targets(None, Some("ses_explicit"), None, false),
             SessionTargetResolution::Resolved("ses_explicit".to_string())
         );
         assert_eq!(
-            resolve_targets(None, None, Some("ses_reply")),
+            resolve_targets(None, None, Some("ses_reply"), true),
             SessionTargetResolution::Resolved("ses_reply".to_string())
         );
         assert_eq!(
-            resolve_targets(Some("ses_1"), Some("ses_1"), Some("ses_1")),
+            resolve_targets(Some("ses_1"), Some("ses_1"), Some("ses_1"), true),
             SessionTargetResolution::Resolved("ses_1".to_string())
+        );
+    }
+
+    #[test]
+    fn unlinked_replies_never_fall_back_to_the_topic() {
+        assert_eq!(
+            resolve_targets(Some("ses_topic"), None, None, true),
+            SessionTargetResolution::UnlinkedReply
+        );
+        assert_eq!(
+            resolve_targets(Some("ses_topic"), Some("ses_explicit"), None, true),
+            SessionTargetResolution::UnlinkedReply
         );
     }
 
     #[test]
     fn errors_when_no_session_target_exists() {
         assert_eq!(
-            resolve_targets(None, None, None),
+            resolve_targets(None, None, None, false),
             SessionTargetResolution::Missing
         );
     }
 
     #[test]
     fn errors_when_session_targets_conflict() {
-        let resolution = resolve_targets(Some("ses_topic"), Some("ses_explicit"), None);
-        assert!(matches!(resolution, SessionTargetResolution::Conflict(_)));
-        let resolution = resolve_targets(Some("ses_topic"), None, Some("ses_reply"));
-        assert!(matches!(resolution, SessionTargetResolution::Conflict(_)));
-        let resolution = resolve_targets(None, Some("ses_explicit"), Some("ses_reply"));
-        assert!(matches!(resolution, SessionTargetResolution::Conflict(_)));
+        assert!(matches!(
+            resolve_targets(Some("ses_topic"), Some("ses_explicit"), None, false),
+            SessionTargetResolution::Conflict(_)
+        ));
+        assert!(matches!(
+            resolve_targets(Some("ses_topic"), None, Some("ses_reply"), true),
+            SessionTargetResolution::Conflict(_)
+        ));
+        assert!(matches!(
+            resolve_targets(None, Some("ses_explicit"), Some("ses_reply"), true),
+            SessionTargetResolution::Conflict(_)
+        ));
     }
 
     #[test]

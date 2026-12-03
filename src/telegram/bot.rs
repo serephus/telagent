@@ -246,6 +246,7 @@ async fn default_session_directory(state: &AppState, conversation: Conversation)
         .unwrap_or_default())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_command(
     bot: &Bot,
     state: &AppState,

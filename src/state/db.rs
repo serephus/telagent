@@ -523,7 +523,6 @@ impl Db {
         .await
     }
 
-    #[allow(dead_code)]
     pub async fn set_conversation_session(
         &self,
         conversation: Conversation,
@@ -551,7 +550,6 @@ impl Db {
         .await
     }
 
-    #[allow(dead_code)]
     pub async fn conversation_session(&self, conversation: Conversation) -> Result<Option<String>> {
         let conversation_key = conversation_key(conversation.chat_id, conversation.thread_id);
         self.run(move |db| {
@@ -568,7 +566,6 @@ impl Db {
         .await
     }
 
-    #[allow(dead_code)]
     pub async fn conversation_for_session(&self, session_id: &str) -> Result<Option<Conversation>> {
         let session_id = session_id.to_string();
         self.run(move |db| {
@@ -582,7 +579,6 @@ impl Db {
         .await
     }
 
-    #[allow(dead_code)]
     pub async fn clear_session_conversation(&self, session_id: &str) -> Result<()> {
         let session_id = session_id.to_string();
         self.run(move |db| {
@@ -713,7 +709,7 @@ impl Db {
                     payload,
                     created_at: now(),
                 };
-                let key = pending_key(&request_id, chat_id);
+                let key = pending_key(&request_id, chat_id, thread_id);
                 let bytes = encode(&record)?;
                 table.insert(key.as_str(), bytes.as_slice())?;
             }
@@ -737,12 +733,12 @@ impl Db {
         .await
     }
 
-    pub async fn get_pending_request_for_chat(
+    pub async fn get_pending_request(
         &self,
+        conversation: Conversation,
         request_id: &str,
-        chat_id: i64,
     ) -> Result<Option<PendingRequest>> {
-        let key = pending_key(request_id, chat_id);
+        let key = pending_key(request_id, conversation.chat_id, conversation.thread_id);
         self.run(move |db| {
             let read = db.begin_read()?;
             let table = read.open_table(PENDING)?;
@@ -756,7 +752,7 @@ impl Db {
 
     pub async fn pending_request_for_message(
         &self,
-        chat_id: i64,
+        conversation: Conversation,
         message_id: i32,
     ) -> Result<Option<PendingRequest>> {
         self.run(move |db| {
@@ -766,7 +762,8 @@ impl Db {
             for entry in table.iter()? {
                 let (_, value) = entry?;
                 let record: PendingRequest = decode(value.value())?;
-                if record.chat_id == Some(chat_id)
+                if record.chat_id == Some(conversation.chat_id)
+                    && record.thread_id == conversation.thread_id
                     && record.message_id == Some(message_id)
                     && found
                         .as_ref()
@@ -990,7 +987,7 @@ impl Db {
             markup,
             payload,
         } = notification;
-        let key = notification_key(chat_id, session_id, message_id);
+        let key = notification_key(chat_id, thread_id, session_id, message_id);
         let item = NotificationOutboxItem {
             key: key.clone(),
             chat_id,
@@ -1207,8 +1204,16 @@ impl Db {
     }
 }
 
-fn notification_key(chat_id: i64, session_id: &str, message_id: &str) -> String {
-    format!("{chat_id}{SEPARATOR}{session_id}{SEPARATOR}{message_id}")
+fn notification_key(
+    chat_id: i64,
+    thread_id: Option<i32>,
+    session_id: &str,
+    message_id: &str,
+) -> String {
+    let thread_id = thread_id
+        .map(|thread_id| thread_id.to_string())
+        .unwrap_or_default();
+    format!("{chat_id}{SEPARATOR}{thread_id}{SEPARATOR}{session_id}{SEPARATOR}{message_id}")
 }
 
 fn initialize(db: &Database) -> Result<()> {
@@ -1314,8 +1319,11 @@ fn telegram_message_key(chat_id: i64, message_id: i32) -> String {
     format!("{chat_id}{SEPARATOR}{message_id}")
 }
 
-fn pending_key(request_id: &str, chat_id: i64) -> String {
-    format!("{request_id}{SEPARATOR}{chat_id}")
+fn pending_key(request_id: &str, chat_id: i64, thread_id: Option<i32>) -> String {
+    let thread_id = thread_id
+        .map(|thread_id| thread_id.to_string())
+        .unwrap_or_default();
+    format!("{request_id}{SEPARATOR}{chat_id}{SEPARATOR}{thread_id}")
 }
 
 fn conversation_key(chat_id: i64, thread_id: Option<i32>) -> String {
@@ -1652,7 +1660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_requests_are_scoped_per_chat() {
+    async fn pending_requests_are_scoped_per_conversation() {
         let (_dir, db) = temp_db().await;
         db.add_pending_request(
             "per_1",
@@ -1676,7 +1684,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(db.list_pending_requests().await.unwrap().len(), 2);
+        db.add_pending_request(
+            "per_2",
+            "question",
+            "ses_2",
+            Some(1),
+            Some(5),
+            Some(30),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.list_pending_requests().await.unwrap().len(), 3);
         assert_eq!(
             db.pending_request_count(Conversation {
                 chat_id: 1,
@@ -1693,44 +1712,133 @@ mod tests {
             })
             .await
             .unwrap(),
-            0
+            1
+        );
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: Some(5),
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: Some(5),
+                },
+                "per_2",
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
 
         assert!(
-            db.get_pending_request_for_chat("per_1", 1)
-                .await
-                .unwrap()
-                .is_some()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
         assert!(
-            db.get_pending_request_for_chat("per_1", 2)
-                .await
-                .unwrap()
-                .is_some()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 2,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
         assert!(
-            db.get_pending_request_for_chat("per_1", 3)
-                .await
-                .unwrap()
-                .is_none()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 3,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: Some(5),
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
 
-        let by_message = db.pending_request_for_message(2, 20).await.unwrap();
+        let by_message = db
+            .pending_request_for_message(
+                Conversation {
+                    chat_id: 2,
+                    thread_id: None,
+                },
+                20,
+            )
+            .await
+            .unwrap();
         assert_eq!(by_message.unwrap().request_id, "per_1");
 
         db.remove_pending_request("per_1").await.unwrap();
+        assert_eq!(db.list_pending_requests().await.unwrap().len(), 1);
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: Some(5),
+                },
+                "per_2",
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        db.remove_pending_request("per_2").await.unwrap();
         assert!(db.list_pending_requests().await.unwrap().is_empty());
         assert!(
-            db.get_pending_request_for_chat("per_1", 1)
-                .await
-                .unwrap()
-                .is_none()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         assert!(
-            db.get_pending_request_for_chat("per_1", 2)
-                .await
-                .unwrap()
-                .is_none()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 2,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 

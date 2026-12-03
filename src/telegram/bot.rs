@@ -158,7 +158,7 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
 
         if let Some(pending) = state
             .db
-            .pending_request_for_message(chat_id.0, replied_message_id)
+            .pending_request_for_message(conversation, replied_message_id)
             .await?
             && pending.kind == "question"
         {
@@ -475,9 +475,13 @@ async fn handle_command(
             }
             let dead = state.db.list_dead_notifications(5).await?;
             if let Some(last) = dead.first() {
+                let thread = last
+                    .thread_id
+                    .map(|thread_id| format!(" thread {thread_id}"))
+                    .unwrap_or_default();
                 text.push_str(&format!("\nDropped notifications (recent): {}", dead.len()));
                 text.push_str(&format!(
-                    "\nLast drop: {} {} chat {} after {} attempts: {}",
+                    "\nLast drop: {} {} chat {}{thread} after {} attempts: {}",
                     last.kind,
                     last.session_id,
                     last.chat_id,
@@ -949,6 +953,7 @@ async fn send_export_message(
 async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) -> Result<()> {
     let user_id = callback.from.id.0;
     let target = ChatTarget::from_callback(callback);
+    let conversation = target.conversation();
     let chat_id = target.chat_id.0;
     let _ = bot.answer_callback_query(callback.id.clone()).await;
 
@@ -964,11 +969,11 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
     let data = callback.data.as_deref().unwrap_or("");
     let parts: Vec<&str> = data.split(':').collect();
     match parts.as_slice() {
-        ["r", _] | ["u", _] => {
+        ["r", _] | ["u", _] | ["s"] => {
             send(
                 bot,
                 target,
-                "Each chat or topic now uses its own session. Use /new to start a new one.",
+                "Each chat or topic now uses its own session. Use /status or /new.",
             )
             .await?;
         }
@@ -988,7 +993,7 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
             };
             let Some(pending) = state
                 .db
-                .get_pending_request_for_chat(request_id, chat_id)
+                .get_pending_request(conversation, request_id)
                 .await?
             else {
                 send(bot, target, "That request has expired.").await?;
@@ -1046,7 +1051,7 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
         ["q", question_index, option_index, request_id] => {
             let Some(pending) = state
                 .db
-                .get_pending_request_for_chat(request_id, chat_id)
+                .get_pending_request(conversation, request_id)
                 .await?
             else {
                 send(bot, target, "That question has expired.").await?;

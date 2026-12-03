@@ -990,10 +990,16 @@ mod tests {
         notifier.retry_notifications(10).await.unwrap();
         assert!(db.list_notifications(10).await.unwrap().is_empty());
         assert!(
-            db.get_pending_request_for_chat("per_1", 1)
-                .await
-                .unwrap()
-                .is_some()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
         assert_eq!(transport.sends().len(), 1);
 

@@ -54,11 +54,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Create or open a topic for a session",
     },
     CommandSpec {
-        name: "attach",
-        usage: "ID",
-        description: "Attach this topic to an existing session",
-    },
-    CommandSpec {
         name: "status",
         usage: "",
         description: "Show this conversation and bot state",

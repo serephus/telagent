@@ -157,7 +157,6 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
         && let Some(parsed) = parse_command(text)
     {
         let reply = message.reply_to_message();
-        let is_reply = reply.is_some();
         let reply_session_id = match reply {
             Some(reply) => {
                 state
@@ -174,7 +173,6 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
             &parsed,
             bound,
             reply_session_id.as_deref(),
-            is_reply,
             target,
             conversation,
         )
@@ -436,7 +434,6 @@ async fn handle_command(
     parsed: &ParsedCommand<'_>,
     bound: bool,
     reply_session_id: Option<&str>,
-    is_reply: bool,
     target: ChatTarget,
     conversation: Conversation,
 ) -> Result<()> {
@@ -506,6 +503,27 @@ async fn handle_command(
             if target.is_management() {
                 return start_session_unbound(bot, state, target, parsed.raw_args).await;
             }
+            if let Some(session_id) = state.db.conversation_session(conversation).await? {
+                let existing = state
+                    .db
+                    .get_session(&state.instance_id, &session_id)
+                    .await?;
+                if existing
+                    .as_ref()
+                    .is_some_and(|session| session.state != "deleted")
+                {
+                    send(
+                        bot,
+                        target,
+                        format!(
+                            "This topic is already bound to {session_id}. Create a new topic or keep using that session."
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                state.db.clear_session_conversation(&session_id).await?;
+            }
             let (requested_directory, prompt) = parse_new_args(parsed.raw_args);
             let requested = requested_directory.as_deref().unwrap_or("");
             let Some(directory) =
@@ -562,68 +580,17 @@ async fn handle_command(
                 }
             }
         }
-        "attach" => {
-            let Some(session_id) = topic_target(args, reply_session_id) else {
-                send(
-                    bot,
-                    target,
-                    "Usage: /attach SESSION_ID (or reply to a session message).",
-                )
-                .await?;
-                return Ok(());
-            };
-            let Some(session) = load_session(state, &session_id).await? else {
-                send(bot, target, "Unknown session.").await?;
-                return Ok(());
-            };
-            if target.is_management() {
-                if target.is_forum {
-                    open_session_topic(bot, state, target, &session).await?;
-                } else {
-                    send(
-                        bot,
-                        target,
-                        "Topics require a forum supergroup; use replies to a session message here.",
-                    )
-                    .await?;
-                }
-                return Ok(());
-            }
-            if target.thread_id.is_none() {
-                send(
-                    bot,
-                    target,
-                    "Use /attach inside a topic or /topic from General.",
-                )
-                .await?;
-                return Ok(());
-            }
-            state
-                .db
-                .clear_session_conversation(&session.session_id)
-                .await?;
-            state
-                .db
-                .set_conversation_session(conversation, &session.session_id)
-                .await?;
-            send_linked(
+        "topic" => {
+            let Some(session_id) = require_session_target(
                 bot,
                 state,
                 target,
-                &session.session_id,
-                "command",
-                format!("Attached session {}.", session.session_id),
+                conversation,
+                args.first().copied(),
+                reply_session_id,
             )
-            .await?;
-        }
-        "topic" => {
-            let Some(session_id) = topic_target(args, reply_session_id) else {
-                send(
-                    bot,
-                    target,
-                    "Usage: /topic SESSION_ID (or reply to a session message).",
-                )
-                .await?;
+            .await?
+            else {
                 return Ok(());
             };
             let Some(session) = load_session(state, &session_id).await? else {
@@ -642,10 +609,16 @@ async fn handle_command(
             open_session_topic(bot, state, target, &session).await?;
         }
         "compact" => {
-            let Some(session_id) =
-                resolve_session_id(state, conversation, args, reply_session_id, is_reply).await?
+            let Some(session_id) = require_session_target(
+                bot,
+                state,
+                target,
+                conversation,
+                args.first().copied(),
+                reply_session_id,
+            )
+            .await?
             else {
-                send_missing_session(bot, target, is_reply).await?;
                 return Ok(());
             };
             send(bot, target, format!("Compacting {session_id}...")).await?;
@@ -669,7 +642,6 @@ async fn handle_command(
                 target,
                 parsed.raw_args,
                 reply_session_id,
-                is_reply,
                 conversation,
             )
             .await?;
@@ -790,10 +762,16 @@ async fn handle_command(
             send(bot, target, text).await?;
         }
         "mute" | "unmute" => {
-            let Some(session_id) =
-                resolve_session_id(state, conversation, args, reply_session_id, is_reply).await?
+            let Some(session_id) = require_session_target(
+                bot,
+                state,
+                target,
+                conversation,
+                args.first().copied(),
+                reply_session_id,
+            )
+            .await?
             else {
-                send_missing_session(bot, target, is_reply).await?;
                 return Ok(());
             };
             let muted = command == "mute";
@@ -809,10 +787,16 @@ async fn handle_command(
             .await?;
         }
         "abort" => {
-            let Some(session_id) =
-                resolve_session_id(state, conversation, args, reply_session_id, is_reply).await?
+            let Some(session_id) = require_session_target(
+                bot,
+                state,
+                target,
+                conversation,
+                args.first().copied(),
+                reply_session_id,
+            )
+            .await?
             else {
-                send_missing_session(bot, target, is_reply).await?;
                 return Ok(());
             };
             match state
@@ -835,16 +819,21 @@ async fn handle_command(
                 target,
                 parsed.raw_args,
                 reply_session_id,
-                is_reply,
                 conversation,
             )
             .await?;
         }
         "retry" => {
-            let Some(session_id) =
-                resolve_session_id(state, conversation, args, reply_session_id, is_reply).await?
+            let Some(session_id) = require_session_target(
+                bot,
+                state,
+                target,
+                conversation,
+                args.first().copied(),
+                reply_session_id,
+            )
+            .await?
             else {
-                send_missing_session(bot, target, is_reply).await?;
                 return Ok(());
             };
             let retried = state.db.retry_outbox(&session_id).await?;
@@ -873,7 +862,6 @@ async fn export_history(
     target: ChatTarget,
     raw_args: &str,
     reply_session_id: Option<&str>,
-    is_reply: bool,
     conversation: Conversation,
 ) -> Result<()> {
     let options = match parse_export_args(raw_args) {
@@ -894,17 +882,17 @@ async fn export_history(
         title,
         reveal,
     } = options;
-    let session_id = match session_id {
-        Some(session_id) => session_id,
-        None => {
-            match resolve_session_id(state, conversation, &[], reply_session_id, is_reply).await? {
-                Some(session_id) => session_id,
-                None => {
-                    send_missing_session(bot, target, is_reply).await?;
-                    return Ok(());
-                }
-            }
-        }
+    let Some(session_id) = require_session_target(
+        bot,
+        state,
+        target,
+        conversation,
+        session_id.as_deref(),
+        reply_session_id,
+    )
+    .await?
+    else {
+        return Ok(());
     };
 
     let progress = send_message(bot, target, format!("Exporting {session_id} history...")).await?;
@@ -1001,16 +989,17 @@ async fn handle_model_command(
     target: ChatTarget,
     raw_args: &str,
     reply_session_id: Option<&str>,
-    is_reply: bool,
     conversation: Conversation,
 ) -> Result<()> {
-    let conversation_session = state.db.conversation_session(conversation).await?;
-    let session_id = select_session_id(
-        None,
-        reply_session_id,
-        is_reply,
-        conversation_session.as_deref(),
-    );
+    let session_id =
+        match resolve_session_target(state, conversation, None, reply_session_id).await? {
+            SessionTargetResolution::Resolved(session_id) => Some(session_id),
+            SessionTargetResolution::Missing => None,
+            SessionTargetResolution::Conflict(candidates) => {
+                send(bot, target, conflict_message(&candidates)).await?;
+                return Ok(());
+            }
+        };
     let directory = model_directory(state, session_id.as_deref()).await?;
     let models = match state.backend.list_models(&directory).await {
         Ok(models) => models,
@@ -1056,7 +1045,12 @@ async fn handle_model_command(
     };
 
     let Some(session_id) = session_id else {
-        send_missing_session(bot, target, is_reply).await?;
+        send(
+            bot,
+            target,
+            "No session target. Use an explicit ID, reply to a session message, or run this in a bound topic.",
+        )
+        .await?;
         return Ok(());
     };
 
@@ -1198,12 +1192,6 @@ async fn send_export_message(
         send(bot, target, chunk).await?;
     }
     Ok(())
-}
-
-fn topic_target(args: &[&str], reply_session_id: Option<&str>) -> Option<String> {
-    args.first()
-        .map(|session_id| (*session_id).to_string())
-        .or_else(|| reply_session_id.map(ToString::to_string))
 }
 
 async fn load_session(state: &AppState, session_id: &str) -> Result<Option<SessionRecord>> {
@@ -1676,56 +1664,87 @@ async fn answer_pending_question(
     Ok(())
 }
 
-fn select_session_id(
-    explicit: Option<&str>,
-    reply_session_id: Option<&str>,
-    is_reply: bool,
-    conversation_session_id: Option<&str>,
-) -> Option<String> {
-    if let Some(session_id) = explicit {
-        return Some(session_id.to_string());
-    }
-    if is_reply {
-        return reply_session_id.map(ToString::to_string);
-    }
-    conversation_session_id.map(ToString::to_string)
+#[derive(Debug, PartialEq, Eq)]
+enum SessionTargetResolution {
+    Resolved(String),
+    Missing,
+    Conflict(Vec<(&'static str, String)>),
 }
 
-async fn resolve_session_id(
+fn resolve_targets(
+    topic: Option<&str>,
+    explicit: Option<&str>,
+    reply: Option<&str>,
+) -> SessionTargetResolution {
+    let mut candidates = Vec::new();
+    if let Some(session_id) = topic {
+        candidates.push(("topic", session_id));
+    }
+    if let Some(session_id) = explicit {
+        candidates.push(("explicit", session_id));
+    }
+    if let Some(session_id) = reply {
+        candidates.push(("reply", session_id));
+    }
+    let Some(first) = candidates.first() else {
+        return SessionTargetResolution::Missing;
+    };
+    if candidates
+        .iter()
+        .all(|(_, session_id)| *session_id == first.1)
+    {
+        return SessionTargetResolution::Resolved(first.1.to_string());
+    }
+    SessionTargetResolution::Conflict(
+        candidates
+            .into_iter()
+            .map(|(source, session_id)| (source, session_id.to_string()))
+            .collect(),
+    )
+}
+
+async fn resolve_session_target(
     state: &AppState,
     conversation: Conversation,
-    args: &[&str],
-    reply_session_id: Option<&str>,
-    is_reply: bool,
-) -> Result<Option<String>> {
-    if !args.is_empty() || is_reply {
-        return Ok(select_session_id(
-            args.first().copied(),
-            reply_session_id,
-            is_reply,
-            None,
-        ));
-    }
-    let session_id = state.db.conversation_session(conversation).await?;
-    Ok(select_session_id(None, None, false, session_id.as_deref()))
+    explicit: Option<&str>,
+    reply: Option<&str>,
+) -> Result<SessionTargetResolution> {
+    let topic = state.db.conversation_session(conversation).await?;
+    Ok(resolve_targets(topic.as_deref(), explicit, reply))
 }
 
-async fn send_missing_session(bot: &Bot, target: ChatTarget, is_reply: bool) -> Result<()> {
-    if is_reply {
-        send(
-            bot,
-            target,
-            "This reply isn't linked to a session. Reply to a session message or pass a session ID.",
-        )
-        .await
-    } else {
-        send(
-            bot,
-            target,
-            "No session selected. Pass a session ID or reply to a session message.",
-        )
-        .await
+async fn require_session_target(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    conversation: Conversation,
+    explicit: Option<&str>,
+    reply: Option<&str>,
+) -> Result<Option<String>> {
+    match resolve_session_target(state, conversation, explicit, reply).await? {
+        SessionTargetResolution::Resolved(session_id) => Ok(Some(session_id)),
+        SessionTargetResolution::Missing => {
+            send(
+                bot,
+                target,
+                "No session target. Use an explicit ID, reply to a session message, or run this in a bound topic.",
+            )
+            .await?;
+            Ok(None)
+        }
+        SessionTargetResolution::Conflict(candidates) => {
+            send(bot, target, conflict_message(&candidates)).await?;
+            Ok(None)
+        }
     }
+}
+
+fn conflict_message(candidates: &[(&'static str, String)]) -> String {
+    let mut message = String::from("Conflicting session targets; refusing to choose:");
+    for (source, session_id) in candidates {
+        message.push_str(&format!("\n- {source}: {session_id}"));
+    }
+    message
 }
 
 fn resolve_directory(requested: &str, base: &str) -> PathBuf {
@@ -1921,40 +1940,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_session_wins_over_reply_and_active() {
+    fn resolves_a_single_session_target() {
         assert_eq!(
-            select_session_id(Some("ses_arg"), Some("ses_reply"), true, Some("ses_active")),
-            Some("ses_arg".to_string())
+            resolve_targets(Some("ses_topic"), None, None),
+            SessionTargetResolution::Resolved("ses_topic".to_string())
+        );
+        assert_eq!(
+            resolve_targets(None, Some("ses_explicit"), None),
+            SessionTargetResolution::Resolved("ses_explicit".to_string())
+        );
+        assert_eq!(
+            resolve_targets(None, None, Some("ses_reply")),
+            SessionTargetResolution::Resolved("ses_reply".to_string())
+        );
+        assert_eq!(
+            resolve_targets(Some("ses_1"), Some("ses_1"), Some("ses_1")),
+            SessionTargetResolution::Resolved("ses_1".to_string())
         );
     }
 
     #[test]
-    fn reply_uses_mapped_session() {
+    fn errors_when_no_session_target_exists() {
         assert_eq!(
-            select_session_id(None, Some("ses_reply"), true, Some("ses_active")),
-            Some("ses_reply".to_string())
+            resolve_targets(None, None, None),
+            SessionTargetResolution::Missing
         );
     }
 
     #[test]
-    fn reply_without_mapping_never_uses_active() {
-        assert_eq!(
-            select_session_id(None, None, true, Some("ses_active")),
-            None
-        );
-    }
-
-    #[test]
-    fn direct_message_uses_conversation_session() {
-        assert_eq!(
-            select_session_id(None, None, false, Some("ses_conversation")),
-            Some("ses_conversation".to_string())
-        );
-    }
-
-    #[test]
-    fn direct_message_without_conversation_has_no_session() {
-        assert_eq!(select_session_id(None, None, false, None), None);
+    fn errors_when_session_targets_conflict() {
+        let resolution = resolve_targets(Some("ses_topic"), Some("ses_explicit"), None);
+        assert!(matches!(resolution, SessionTargetResolution::Conflict(_)));
+        let resolution = resolve_targets(Some("ses_topic"), None, Some("ses_reply"));
+        assert!(matches!(resolution, SessionTargetResolution::Conflict(_)));
+        let resolution = resolve_targets(None, Some("ses_explicit"), Some("ses_reply"));
+        assert!(matches!(resolution, SessionTargetResolution::Conflict(_)));
     }
 
     #[test]

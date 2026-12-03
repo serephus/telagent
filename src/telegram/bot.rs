@@ -77,7 +77,9 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
     if let Some(text) = message.text()
         && let Some(parsed) = parse_command(text)
     {
-        let reply_session_id = match message.reply_to_message() {
+        let reply = message.reply_to_message();
+        let is_reply = reply.is_some();
+        let reply_session_id = match reply {
             Some(reply) => {
                 state
                     .db
@@ -93,6 +95,7 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
             &parsed,
             bound,
             reply_session_id.as_deref(),
+            is_reply,
         )
         .await?;
         return Ok(());
@@ -134,6 +137,14 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
             send_feedback(bot, state, chat_id, &session_id, text).await?;
             return Ok(());
         }
+
+        send(
+            bot,
+            chat_id,
+            "That message isn't linked to a session. Reply to a session message, or send a direct message to use the active session.",
+        )
+        .await?;
+        return Ok(());
     }
 
     if let Some(session_id) = state.db.active_session(chat_id.0).await? {
@@ -142,7 +153,7 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
         send(
             bot,
             chat_id,
-            "No active session. Reply to a notification or use /sessions then /use ID.",
+            "No active session. Use /sessions then /use ID.",
         )
         .await?;
     }
@@ -157,6 +168,7 @@ async fn handle_command(
     parsed: &ParsedCommand<'_>,
     bound: bool,
     reply_session_id: Option<&str>,
+    is_reply: bool,
 ) -> Result<()> {
     let chat_id = message.chat.id;
     let user_id = message.from.as_ref().map(|user| user.id.0).unwrap_or(0);
@@ -307,7 +319,7 @@ async fn handle_command(
                             }
                         }
                     }
-                    send(bot, chat_id, text).await?;
+                    send_linked(bot, state, chat_id, &session.session_id, "command", text).await?;
                 }
                 Err(error) => {
                     tracing::warn!(directory = %directory, %error, "failed to create session");
@@ -322,9 +334,9 @@ async fn handle_command(
         }
         "compact" => {
             let Some(session_id) =
-                resolve_session_id(state, chat_id.0, args, reply_session_id).await?
+                resolve_session_id(state, chat_id.0, args, reply_session_id, is_reply).await?
             else {
-                send(bot, chat_id, "No active session. Pass a session ID.").await?;
+                send_missing_session(bot, chat_id, is_reply).await?;
                 return Ok(());
             };
             send(bot, chat_id, format!("Compacting {session_id}...")).await?;
@@ -342,7 +354,15 @@ async fn handle_command(
             }
         }
         "model" | "models" => {
-            handle_model_command(bot, state, chat_id, parsed.raw_args, reply_session_id).await?;
+            handle_model_command(
+                bot,
+                state,
+                chat_id,
+                parsed.raw_args,
+                reply_session_id,
+                is_reply,
+            )
+            .await?;
         }
         "sessions" => {
             send_sessions(bot, state, chat_id).await?;
@@ -455,25 +475,11 @@ async fn handle_command(
                 send(bot, chat_id, "Unknown session.").await?;
             }
         }
-        "cancel" => match state.db.active_session(chat_id.0).await? {
-            Some(session_id) => {
-                state.db.clear_active_session(chat_id.0).await?;
-                send(
-                    bot,
-                    chat_id,
-                    format!("Cleared active session {session_id}."),
-                )
-                .await?;
-            }
-            None => {
-                send(bot, chat_id, "No active session.").await?;
-            }
-        },
         "mute" | "unmute" => {
             let Some(session_id) =
-                resolve_session_id(state, chat_id.0, args, reply_session_id).await?
+                resolve_session_id(state, chat_id.0, args, reply_session_id, is_reply).await?
             else {
-                send(bot, chat_id, "No active session. Pass a session ID.").await?;
+                send_missing_session(bot, chat_id, is_reply).await?;
                 return Ok(());
             };
             let muted = command == "mute";
@@ -490,9 +496,9 @@ async fn handle_command(
         }
         "abort" => {
             let Some(session_id) =
-                resolve_session_id(state, chat_id.0, args, reply_session_id).await?
+                resolve_session_id(state, chat_id.0, args, reply_session_id, is_reply).await?
             else {
-                send(bot, chat_id, "No active session. Pass a session ID.").await?;
+                send_missing_session(bot, chat_id, is_reply).await?;
                 return Ok(());
             };
             match state
@@ -509,13 +515,21 @@ async fn handle_command(
             }
         }
         "export" => {
-            export_history(bot, state, chat_id, parsed.raw_args, reply_session_id).await?;
+            export_history(
+                bot,
+                state,
+                chat_id,
+                parsed.raw_args,
+                reply_session_id,
+                is_reply,
+            )
+            .await?;
         }
         "retry" => {
             let Some(session_id) =
-                resolve_session_id(state, chat_id.0, args, reply_session_id).await?
+                resolve_session_id(state, chat_id.0, args, reply_session_id, is_reply).await?
             else {
-                send(bot, chat_id, "No active session. Pass a session ID.").await?;
+                send_missing_session(bot, chat_id, is_reply).await?;
                 return Ok(());
             };
             let retried = state.db.retry_outbox(&session_id).await?;
@@ -549,6 +563,7 @@ async fn export_history(
     chat_id: ChatId,
     raw_args: &str,
     reply_session_id: Option<&str>,
+    is_reply: bool,
 ) -> Result<()> {
     let options = match parse_export_args(raw_args) {
         Ok(options) => options,
@@ -570,16 +585,15 @@ async fn export_history(
     } = options;
     let session_id = match session_id {
         Some(session_id) => session_id,
-        None => match reply_session_id {
-            Some(session_id) => session_id.to_string(),
-            None => match state.db.active_session(chat_id.0).await? {
+        None => {
+            match resolve_session_id(state, chat_id.0, &[], reply_session_id, is_reply).await? {
                 Some(session_id) => session_id,
                 None => {
-                    send(bot, chat_id, "No active session. Pass a session ID.").await?;
+                    send_missing_session(bot, chat_id, is_reply).await?;
                     return Ok(());
                 }
-            },
-        },
+            }
+        }
     };
 
     let progress = bot
@@ -685,10 +699,12 @@ async fn handle_model_command(
     chat_id: ChatId,
     raw_args: &str,
     reply_session_id: Option<&str>,
+    is_reply: bool,
 ) -> Result<()> {
-    let session_id = match reply_session_id {
-        Some(session_id) => Some(session_id.to_string()),
-        None => state.db.active_session(chat_id.0).await?,
+    let session_id = if is_reply {
+        reply_session_id.map(ToString::to_string)
+    } else {
+        state.db.active_session(chat_id.0).await?
     };
     let directory = model_directory(state, session_id.as_deref()).await?;
     let models = match state.backend.list_models(&directory).await {
@@ -735,12 +751,7 @@ async fn handle_model_command(
     };
 
     let Some(session_id) = session_id else {
-        send(
-            bot,
-            chat_id,
-            "No active session. Reply to a notification or use /use ID.",
-        )
-        .await?;
+        send_missing_session(bot, chat_id, is_reply).await?;
         return Ok(());
     };
 
@@ -1097,13 +1108,24 @@ async fn send_feedback(
         .await
     {
         Ok(()) => {
-            send(bot, chat_id, format!("Sent to {session_id}.")).await?;
+            send_linked(
+                bot,
+                state,
+                chat_id,
+                session_id,
+                "feedback",
+                format!("Sent to {session_id}."),
+            )
+            .await?;
         }
         Err(error) => {
             state.db.enqueue_outbox(session_id, text).await?;
-            send(
+            send_linked(
                 bot,
+                state,
                 chat_id,
+                session_id,
+                "feedback",
                 format!(
                     "Could not deliver immediately ({error}). Queued and will retry when the session is available."
                 ),
@@ -1220,19 +1242,56 @@ async fn send_sessions(bot: &Bot, state: &AppState, chat_id: ChatId) -> Result<(
     Ok(())
 }
 
+fn select_session_id(
+    explicit: Option<&str>,
+    reply_session_id: Option<&str>,
+    is_reply: bool,
+    active_session_id: Option<&str>,
+) -> Option<String> {
+    if let Some(session_id) = explicit {
+        return Some(session_id.to_string());
+    }
+    if is_reply {
+        return reply_session_id.map(ToString::to_string);
+    }
+    active_session_id.map(ToString::to_string)
+}
+
 async fn resolve_session_id(
     state: &AppState,
     chat_id: i64,
     args: &[&str],
     reply_session_id: Option<&str>,
+    is_reply: bool,
 ) -> Result<Option<String>> {
-    if let Some(session_id) = args.first() {
-        return Ok(Some((*session_id).to_string()));
+    if !args.is_empty() || is_reply {
+        return Ok(select_session_id(
+            args.first().copied(),
+            reply_session_id,
+            is_reply,
+            None,
+        ));
     }
-    if let Some(session_id) = reply_session_id {
-        return Ok(Some(session_id.to_string()));
+    let active_session_id = state.db.active_session(chat_id).await?;
+    Ok(select_session_id(
+        None,
+        None,
+        false,
+        active_session_id.as_deref(),
+    ))
+}
+
+async fn send_missing_session(bot: &Bot, chat_id: ChatId, is_reply: bool) -> Result<()> {
+    if is_reply {
+        send(
+            bot,
+            chat_id,
+            "This reply isn't linked to a session. Reply to a session message or pass a session ID.",
+        )
+        .await
+    } else {
+        send(bot, chat_id, "No active session. Pass a session ID.").await
     }
-    state.db.active_session(chat_id).await
 }
 
 fn resolve_directory(requested: &str, base: &str) -> PathBuf {
@@ -1252,8 +1311,9 @@ fn resolve_directory(requested: &str, base: &str) -> PathBuf {
     }
 }
 
-async fn send(bot: &Bot, chat_id: ChatId, text: impl Into<String>) -> Result<()> {
-    bot.send_message(chat_id, text.into())
+async fn send_message(bot: &Bot, chat_id: ChatId, text: impl Into<String>) -> Result<Message> {
+    Ok(bot
+        .send_message(chat_id, text.into())
         .link_preview_options(LinkPreviewOptions {
             is_disabled: true,
             url: None,
@@ -1261,7 +1321,36 @@ async fn send(bot: &Bot, chat_id: ChatId, text: impl Into<String>) -> Result<()>
             prefer_large_media: false,
             show_above_text: false,
         })
-        .await?;
+        .await?)
+}
+
+async fn send(bot: &Bot, chat_id: ChatId, text: impl Into<String>) -> Result<()> {
+    send_message(bot, chat_id, text).await?;
+    Ok(())
+}
+
+async fn send_linked(
+    bot: &Bot,
+    state: &AppState,
+    chat_id: ChatId,
+    session_id: &str,
+    kind: &str,
+    text: impl Into<String>,
+) -> Result<()> {
+    let message = send_message(bot, chat_id, text).await?;
+    if let Err(error) = state
+        .db
+        .store_telegram_message(chat_id.0, message.id.0, session_id, kind)
+        .await
+    {
+        tracing::warn!(
+            chat_id = chat_id.0,
+            message_id = message.id.0,
+            session_id,
+            %error,
+            "failed to link telegram message to session"
+        );
+    }
     Ok(())
 }
 
@@ -1400,6 +1489,43 @@ fn parse_first_argument(input: &str) -> (String, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_session_wins_over_reply_and_active() {
+        assert_eq!(
+            select_session_id(Some("ses_arg"), Some("ses_reply"), true, Some("ses_active")),
+            Some("ses_arg".to_string())
+        );
+    }
+
+    #[test]
+    fn reply_uses_mapped_session() {
+        assert_eq!(
+            select_session_id(None, Some("ses_reply"), true, Some("ses_active")),
+            Some("ses_reply".to_string())
+        );
+    }
+
+    #[test]
+    fn reply_without_mapping_never_uses_active() {
+        assert_eq!(
+            select_session_id(None, None, true, Some("ses_active")),
+            None
+        );
+    }
+
+    #[test]
+    fn direct_message_uses_active_session() {
+        assert_eq!(
+            select_session_id(None, None, false, Some("ses_active")),
+            Some("ses_active".to_string())
+        );
+    }
+
+    #[test]
+    fn direct_message_without_active_has_no_session() {
+        assert_eq!(select_session_id(None, None, false, None), None);
+    }
 
     #[test]
     fn resolves_relative_directory_under_base() {

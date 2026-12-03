@@ -160,7 +160,6 @@ and interact with the bot. An empty list relies on the pairing code alone.
 /model [PROVIDER/MODEL]
 /sessions
 /use ID
-/cancel
 /status
 /mute [ID]
 /unmute [ID]
@@ -170,20 +169,22 @@ and interact with the bot. An empty list relies on the pairing code alone.
 /help
 ```
 
-Reply to any notification to send feedback to that session. If no reply target
-is set, the active session from `/use` is used. Feedback that cannot be delivered
-immediately is queued and retried with exponential backoff; `/retry [ID]`
-reschedules queued feedback for a session, and `/status` reports queue depth,
-backend health, event/retry counters, stale sessions, and the last delivery
-error.
+Reply to any session message (notifications, "Started session ..." replies, and
+feedback acknowledgements) to send feedback to that session. Replies never fall
+back to the active session: if the replied-to message is not linked to a session,
+the bot returns an error. Send a direct message (not a reply) to use the active
+session from `/use`. Feedback that cannot be delivered immediately is queued and
+retried with exponential backoff; `/retry [ID]` reschedules queued feedback for a
+session, and `/status` reports queue depth, backend health, event/retry counters,
+stale sessions, and the last delivery error.
 
-Commands such as `/compact`, `/mute`, and `/abort` also use the replied
-notification's session when sent as a reply. `/cancel` clears the active
-session selection; `/status` shows it with a `*` and reports pending requests.
+Commands with a session target use an explicit ID or the replied-to session.
+When sent as a reply they never fall back to the active session. `/status` shows
+the active session with a `*` and reports pending requests.
 
 `/export` uploads the entire session history to the configured cocoon pastebin
-and replies with the URL(s). It uses the replied notification, an explicit
-session ID, or the active session. The paste title defaults to the session title
+and replies with the URL(s). It uses an explicit session ID, the replied-to
+session, or the active session for a direct message. The paste title defaults to the session title
 and can be overridden with `--title`. The paste is revealed immediately by
 default; `--reveal` accepts a cocoon publish time such as `2030-01-01`,
 `2030-01-01 00:00`, or `2030-01-01T00:00:00Z` (UTC). Quote values that contain
@@ -210,12 +211,13 @@ Quote paths that contain spaces:
 /new -- summarize the open issues
 ```
 
-`/compact` compacts the active session with its current model.
+`/compact` compacts the session given by ID, the replied-to session, or the
+active session for a direct message.
 
-`/model` shows the active session's current model and the available providers.
+`/model` shows the target session's current model and the available providers.
 Use `/model PROVIDER` to list that provider's models, and
-`/model PROVIDER/MODEL` to switch the active session (or the replied-to
-notification's session). The switch applies from the next model call onward.
+`/model PROVIDER/MODEL` to switch the replied-to session, or the active session
+for a direct message. The switch applies from the next model call onward.
 Both the V1 and V2 backends are supported; the V1 backend records the switch by
 sending a synthetic no-reply prompt that carries the selected model.
 

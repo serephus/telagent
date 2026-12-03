@@ -443,6 +443,17 @@ async fn handle_event(state: &AppState, event: AgentEvent) -> Result<()> {
             state.sync_session(&info, &existing_state).await?;
         }
         AgentEvent::SessionDeleted(session_id) => {
+            if let Some(conversation) = state.db.conversation_for_session(&session_id).await?
+                && let Err(error) = state.notifier.close_topic(conversation).await
+            {
+                tracing::warn!(
+                    session_id = %session_id,
+                    chat_id = conversation.chat_id,
+                    thread_id = conversation.thread_id,
+                    %error,
+                    "failed to close session topic"
+                );
+            }
             state.db.update_state(&session_id, "deleted").await?;
             state.db.clear_session_conversation(&session_id).await?;
             state

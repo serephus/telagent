@@ -732,6 +732,7 @@ mod tests {
             last_notified_message_id: None,
             notification_pending: false,
             muted: false,
+            topic_closed: false,
             updated_at: 0,
         };
         let context = SessionContext {
@@ -776,6 +777,7 @@ mod tests {
             last_notified_message_id: None,
             notification_pending: false,
             muted: false,
+            topic_closed: false,
             updated_at: 0,
         }
     }

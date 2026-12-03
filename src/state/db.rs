@@ -13,6 +13,9 @@ const KV: TableDefinition<&str, &[u8]> = TableDefinition::new("kv");
 const BINDINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("bindings");
 const PAIRING: TableDefinition<&str, &[u8]> = TableDefinition::new("pairing_codes");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
+const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
+const SESSION_CONVERSATIONS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("session_conversations");
 const TELEGRAM_MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("telegram_messages");
 const PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_requests");
 const PROCESSED: TableDefinition<i64, ()> = TableDefinition::new("processed_updates");
@@ -27,6 +30,13 @@ const SEPARATOR: char = '\u{1f}';
 #[derive(Clone)]
 pub struct Db {
     db: Arc<Database>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub chat_id: i64,
+    #[serde(default)]
+    pub thread_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,6 +512,99 @@ impl Db {
             }
             sessions.sort_by_key(|session| session.updated_at);
             Ok(sessions)
+        })
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn set_conversation_session(
+        &self,
+        conversation: Conversation,
+        session_id: &str,
+    ) -> Result<()> {
+        let conversation_key = conversation_key(conversation.chat_id, conversation.thread_id);
+        let session_id = session_id.to_string();
+        self.run(move |db| {
+            let write = db.begin_write()?;
+            {
+                let mut conversations = write.open_table(CONVERSATIONS)?;
+                let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
+                if let Some(value) = conversations.get(conversation_key.as_str())? {
+                    let previous = String::from_utf8(value.value().to_vec())
+                        .context("conversation session is not valid UTF-8")?;
+                    sessions.remove(previous.as_str())?;
+                }
+                conversations.insert(conversation_key.as_str(), session_id.as_bytes())?;
+                let bytes = encode(&conversation)?;
+                sessions.insert(session_id.as_str(), bytes.as_slice())?;
+            }
+            write.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn conversation_session(&self, conversation: Conversation) -> Result<Option<String>> {
+        let conversation_key = conversation_key(conversation.chat_id, conversation.thread_id);
+        self.run(move |db| {
+            let read = db.begin_read()?;
+            let table = read.open_table(CONVERSATIONS)?;
+            match table.get(conversation_key.as_str())? {
+                Some(value) => Ok(Some(
+                    String::from_utf8(value.value().to_vec())
+                        .context("conversation session is not valid UTF-8")?,
+                )),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn conversation_for_session(&self, session_id: &str) -> Result<Option<Conversation>> {
+        let session_id = session_id.to_string();
+        self.run(move |db| {
+            let read = db.begin_read()?;
+            let table = read.open_table(SESSION_CONVERSATIONS)?;
+            match table.get(session_id.as_str())? {
+                Some(value) => Ok(Some(decode(value.value())?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn clear_session_conversation(&self, session_id: &str) -> Result<()> {
+        let session_id = session_id.to_string();
+        self.run(move |db| {
+            let write = db.begin_write()?;
+            {
+                let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
+                let conversation = sessions
+                    .get(session_id.as_str())?
+                    .map(|value| decode::<Conversation>(value.value()))
+                    .transpose()?;
+                sessions.remove(session_id.as_str())?;
+                if let Some(conversation) = conversation {
+                    let key = conversation_key(conversation.chat_id, conversation.thread_id);
+                    let mut conversations = write.open_table(CONVERSATIONS)?;
+                    let matches = match conversations.get(key.as_str())? {
+                        Some(value) => {
+                            std::str::from_utf8(value.value())
+                                .context("conversation session is not valid UTF-8")?
+                                == session_id
+                        }
+                        None => false,
+                    };
+                    if matches {
+                        conversations.remove(key.as_str())?;
+                    }
+                }
+            }
+            write.commit()?;
+            Ok(())
         })
         .await
     }
@@ -1131,6 +1234,8 @@ fn initialize(db: &Database) -> Result<()> {
         let _ = write.open_table(BINDINGS)?;
         let _ = write.open_table(PAIRING)?;
         let _ = write.open_table(SESSIONS)?;
+        let _ = write.open_table(CONVERSATIONS)?;
+        let _ = write.open_table(SESSION_CONVERSATIONS)?;
         let _ = write.open_table(TELEGRAM_MESSAGES)?;
         let _ = write.open_table(PENDING)?;
         let _ = write.open_table(PROCESSED)?;
@@ -1138,7 +1243,50 @@ fn initialize(db: &Database) -> Result<()> {
         let _ = write.open_table(NOTIFICATION_OUTBOX)?;
         let _ = write.open_table(NOTIFICATION_DEAD)?;
     }
+    migrate_active_sessions(&write)?;
     write.commit()?;
+    Ok(())
+}
+
+fn migrate_active_sessions(write: &redb::WriteTransaction) -> Result<()> {
+    let mut active = Vec::new();
+    {
+        let kv = write.open_table(KV)?;
+        for entry in kv.iter()? {
+            let (key, value) = entry?;
+            let key = key.value().to_string();
+            let Some(chat_id) = key.strip_prefix("active_session:") else {
+                continue;
+            };
+            let Ok(chat_id) = chat_id.parse::<i64>() else {
+                continue;
+            };
+            let Ok(session_id) = std::str::from_utf8(value.value()) else {
+                continue;
+            };
+            active.push((key, chat_id, session_id.to_string()));
+        }
+    }
+    if active.is_empty() {
+        return Ok(());
+    }
+
+    let mut kv = write.open_table(KV)?;
+    let mut conversations = write.open_table(CONVERSATIONS)?;
+    let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
+    for (key, chat_id, session_id) in active {
+        let conversation = Conversation {
+            chat_id,
+            thread_id: None,
+        };
+        conversations.insert(
+            conversation_key(chat_id, None).as_str(),
+            session_id.as_bytes(),
+        )?;
+        let bytes = encode(&conversation)?;
+        sessions.insert(session_id.as_str(), bytes.as_slice())?;
+        kv.remove(key.as_str())?;
+    }
     Ok(())
 }
 
@@ -1188,6 +1336,13 @@ fn pending_key(request_id: &str, chat_id: i64) -> String {
 
 fn active_session_key(chat_id: i64) -> String {
     format!("active_session:{chat_id}")
+}
+
+fn conversation_key(chat_id: i64, thread_id: Option<i32>) -> String {
+    match thread_id {
+        Some(thread_id) => format!("conversation:{chat_id}:{thread_id}"),
+        None => format!("conversation:{chat_id}"),
+    }
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -1252,6 +1407,89 @@ mod tests {
         let loaded = db.get_session("i", "ses_1").await.unwrap().unwrap();
         assert_eq!(loaded.title, "Title");
         assert_eq!(loaded.state, "busy");
+    }
+
+    #[tokio::test]
+    async fn conversation_binding_roundtrip() {
+        let (_dir, db) = temp_db().await;
+        let conversation = Conversation {
+            chat_id: 7,
+            thread_id: Some(42),
+        };
+        assert_eq!(db.conversation_session(conversation).await.unwrap(), None);
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.conversation_session(conversation).await.unwrap(),
+            Some("ses_1".to_string())
+        );
+        assert_eq!(
+            db.conversation_for_session("ses_1").await.unwrap(),
+            Some(conversation)
+        );
+    }
+
+    #[tokio::test]
+    async fn rebinding_conversation_replaces_session_reverse_mapping() {
+        let (_dir, db) = temp_db().await;
+        let conversation = Conversation {
+            chat_id: 7,
+            thread_id: None,
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        db.set_conversation_session(conversation, "ses_2")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.conversation_session(conversation).await.unwrap(),
+            Some("ses_2".to_string())
+        );
+        assert_eq!(db.conversation_for_session("ses_1").await.unwrap(), None);
+        assert_eq!(
+            db.conversation_for_session("ses_2").await.unwrap(),
+            Some(conversation)
+        );
+
+        db.clear_session_conversation("ses_2").await.unwrap();
+        assert_eq!(db.conversation_session(conversation).await.unwrap(), None);
+        assert_eq!(db.conversation_for_session("ses_2").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn migrates_active_session_to_conversation_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        {
+            let db = Db::open(&path).unwrap();
+            db.run(|db| {
+                let write = db.begin_write()?;
+                {
+                    let mut kv = write.open_table(KV)?;
+                    kv.insert("active_session:7", b"ses_1".as_slice())?;
+                }
+                write.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let conversation = Conversation {
+            chat_id: 7,
+            thread_id: None,
+        };
+        assert_eq!(
+            db.conversation_session(conversation).await.unwrap(),
+            Some("ses_1".to_string())
+        );
+        assert_eq!(
+            db.conversation_for_session("ses_1").await.unwrap(),
+            Some(conversation)
+        );
     }
 
     #[tokio::test]

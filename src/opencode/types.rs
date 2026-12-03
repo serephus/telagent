@@ -28,12 +28,6 @@ pub struct ModelRef {
     pub model_id: String,
 }
 
-impl ModelRef {
-    pub fn reference(&self) -> String {
-        format!("{}/{}", self.provider_id, self.model_id)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     pub provider_id: String,

@@ -209,7 +209,7 @@ telagent closes its forum topic.
 /unbind
 /new [DIRECTORY] [PROMPT]
 /compact [ID]
-/model [PROVIDER/MODEL]
+/model
 /list
 /topic ID
 /status
@@ -280,12 +280,13 @@ Quote paths that contain spaces:
 `/compact` compacts the session given by ID, the replied-to session, or the
 topic's session for a direct message in a bound topic.
 
-`/model` shows the target session's current model and the available providers.
-Use `/model PROVIDER` to list that provider's models, and
-`/model PROVIDER/MODEL` to switch the replied-to session, or the topic's session
-for a direct message. The switch applies from the next model call onward.
-Both the V1 and V2 backends are supported; the V1 backend records the switch by
-sending a synthetic no-reply prompt that carries the selected model.
+`/model` lists the available models as buttons with pagination, like `/list`.
+Tap a model to switch the replied-to session, or the topic's session for a
+direct message. The current model is marked with a check for the selected
+session. `/model` takes no arguments. The switch applies from the next model
+call onward. Both the V1 and V2 backends are supported; the V1 backend records
+the switch by sending a synthetic no-reply prompt that carries the selected
+model.
 
 Notifications also include a `Mute` inline button that suppresses completion
 notifications for that session.

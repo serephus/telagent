@@ -13,6 +13,9 @@ const KV: TableDefinition<&str, &[u8]> = TableDefinition::new("kv");
 const BINDINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("bindings");
 const PAIRING: TableDefinition<&str, &[u8]> = TableDefinition::new("pairing_codes");
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
+const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
+const SESSION_CONVERSATIONS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("session_conversations");
 const TELEGRAM_MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("telegram_messages");
 const PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_requests");
 const PROCESSED: TableDefinition<i64, ()> = TableDefinition::new("processed_updates");
@@ -27,6 +30,13 @@ const SEPARATOR: char = '\u{1f}';
 #[derive(Clone)]
 pub struct Db {
     db: Arc<Database>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub chat_id: i64,
+    #[serde(default)]
+    pub thread_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +63,8 @@ pub struct PendingRequest {
     pub kind: String,
     pub session_id: String,
     pub chat_id: Option<i64>,
+    #[serde(default)]
+    pub thread_id: Option<i32>,
     pub message_id: Option<i32>,
     pub payload: Option<String>,
     #[serde(default)]
@@ -75,6 +87,8 @@ pub struct OutboxItem {
 pub struct NotificationOutboxItem {
     pub key: String,
     pub chat_id: i64,
+    #[serde(default)]
+    pub thread_id: Option<i32>,
     pub session_id: String,
     pub message_id: String,
     pub kind: String,
@@ -92,6 +106,7 @@ pub struct NotificationOutboxItem {
 
 pub struct NewNotification<'a> {
     pub chat_id: i64,
+    pub thread_id: Option<i32>,
     pub session_id: &'a str,
     pub message_id: &'a str,
     pub kind: &'a str,
@@ -103,6 +118,8 @@ pub struct NewNotification<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeadNotification {
     pub chat_id: i64,
+    #[serde(default)]
+    pub thread_id: Option<i32>,
     pub session_id: String,
     pub message_id: String,
     pub kind: String,
@@ -506,14 +523,26 @@ impl Db {
         .await
     }
 
-    pub async fn set_active_session(&self, chat_id: i64, session_id: &str) -> Result<()> {
-        let key = active_session_key(chat_id);
+    pub async fn set_conversation_session(
+        &self,
+        conversation: Conversation,
+        session_id: &str,
+    ) -> Result<()> {
+        let conversation_key = conversation_key(conversation.chat_id, conversation.thread_id);
         let session_id = session_id.to_string();
         self.run(move |db| {
             let write = db.begin_write()?;
             {
-                let mut table = write.open_table(KV)?;
-                table.insert(key.as_str(), session_id.as_bytes())?;
+                let mut conversations = write.open_table(CONVERSATIONS)?;
+                let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
+                if let Some(value) = conversations.get(conversation_key.as_str())? {
+                    let previous = String::from_utf8(value.value().to_vec())
+                        .context("conversation session is not valid UTF-8")?;
+                    sessions.remove(previous.as_str())?;
+                }
+                conversations.insert(conversation_key.as_str(), session_id.as_bytes())?;
+                let bytes = encode(&conversation)?;
+                sessions.insert(session_id.as_str(), bytes.as_slice())?;
             }
             write.commit()?;
             Ok(())
@@ -521,15 +550,15 @@ impl Db {
         .await
     }
 
-    pub async fn active_session(&self, chat_id: i64) -> Result<Option<String>> {
-        let key = active_session_key(chat_id);
+    pub async fn conversation_session(&self, conversation: Conversation) -> Result<Option<String>> {
+        let conversation_key = conversation_key(conversation.chat_id, conversation.thread_id);
         self.run(move |db| {
             let read = db.begin_read()?;
-            let table = read.open_table(KV)?;
-            match table.get(key.as_str())? {
+            let table = read.open_table(CONVERSATIONS)?;
+            match table.get(conversation_key.as_str())? {
                 Some(value) => Ok(Some(
                     String::from_utf8(value.value().to_vec())
-                        .context("active session is not valid UTF-8")?,
+                        .context("conversation session is not valid UTF-8")?,
                 )),
                 None => Ok(None),
             }
@@ -537,7 +566,53 @@ impl Db {
         .await
     }
 
-    pub async fn pending_request_count(&self, chat_id: i64) -> Result<usize> {
+    pub async fn conversation_for_session(&self, session_id: &str) -> Result<Option<Conversation>> {
+        let session_id = session_id.to_string();
+        self.run(move |db| {
+            let read = db.begin_read()?;
+            let table = read.open_table(SESSION_CONVERSATIONS)?;
+            match table.get(session_id.as_str())? {
+                Some(value) => Ok(Some(decode(value.value())?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    pub async fn clear_session_conversation(&self, session_id: &str) -> Result<()> {
+        let session_id = session_id.to_string();
+        self.run(move |db| {
+            let write = db.begin_write()?;
+            {
+                let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
+                let conversation = sessions
+                    .get(session_id.as_str())?
+                    .map(|value| decode::<Conversation>(value.value()))
+                    .transpose()?;
+                sessions.remove(session_id.as_str())?;
+                if let Some(conversation) = conversation {
+                    let key = conversation_key(conversation.chat_id, conversation.thread_id);
+                    let mut conversations = write.open_table(CONVERSATIONS)?;
+                    let matches = match conversations.get(key.as_str())? {
+                        Some(value) => {
+                            std::str::from_utf8(value.value())
+                                .context("conversation session is not valid UTF-8")?
+                                == session_id
+                        }
+                        None => false,
+                    };
+                    if matches {
+                        conversations.remove(key.as_str())?;
+                    }
+                }
+            }
+            write.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn pending_request_count(&self, conversation: Conversation) -> Result<usize> {
         self.run(move |db| {
             let read = db.begin_read()?;
             let table = read.open_table(PENDING)?;
@@ -545,7 +620,9 @@ impl Db {
             for entry in table.iter()? {
                 let (_, value) = entry?;
                 let record: PendingRequest = decode(value.value())?;
-                if record.chat_id == Some(chat_id) {
+                if record.chat_id == Some(conversation.chat_id)
+                    && record.thread_id == conversation.thread_id
+                {
                     count += 1;
                 }
             }
@@ -602,12 +679,14 @@ impl Db {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_pending_request(
         &self,
         request_id: &str,
         kind: &str,
         session_id: &str,
         chat_id: Option<i64>,
+        thread_id: Option<i32>,
         message_id: Option<i32>,
         payload: Option<&str>,
     ) -> Result<()> {
@@ -625,11 +704,12 @@ impl Db {
                     kind,
                     session_id,
                     chat_id: Some(chat_id),
+                    thread_id,
                     message_id,
                     payload,
                     created_at: now(),
                 };
-                let key = pending_key(&request_id, chat_id);
+                let key = pending_key(&request_id, chat_id, thread_id);
                 let bytes = encode(&record)?;
                 table.insert(key.as_str(), bytes.as_slice())?;
             }
@@ -653,12 +733,12 @@ impl Db {
         .await
     }
 
-    pub async fn get_pending_request_for_chat(
+    pub async fn get_pending_request(
         &self,
+        conversation: Conversation,
         request_id: &str,
-        chat_id: i64,
     ) -> Result<Option<PendingRequest>> {
-        let key = pending_key(request_id, chat_id);
+        let key = pending_key(request_id, conversation.chat_id, conversation.thread_id);
         self.run(move |db| {
             let read = db.begin_read()?;
             let table = read.open_table(PENDING)?;
@@ -672,7 +752,7 @@ impl Db {
 
     pub async fn pending_request_for_message(
         &self,
-        chat_id: i64,
+        conversation: Conversation,
         message_id: i32,
     ) -> Result<Option<PendingRequest>> {
         self.run(move |db| {
@@ -682,7 +762,8 @@ impl Db {
             for entry in table.iter()? {
                 let (_, value) = entry?;
                 let record: PendingRequest = decode(value.value())?;
-                if record.chat_id == Some(chat_id)
+                if record.chat_id == Some(conversation.chat_id)
+                    && record.thread_id == conversation.thread_id
                     && record.message_id == Some(message_id)
                     && found
                         .as_ref()
@@ -898,6 +979,7 @@ impl Db {
     ) -> Result<(String, bool)> {
         let NewNotification {
             chat_id,
+            thread_id,
             session_id,
             message_id,
             kind,
@@ -905,10 +987,11 @@ impl Db {
             markup,
             payload,
         } = notification;
-        let key = notification_key(chat_id, session_id, message_id);
+        let key = notification_key(chat_id, thread_id, session_id, message_id);
         let item = NotificationOutboxItem {
             key: key.clone(),
             chat_id,
+            thread_id,
             session_id: session_id.to_string(),
             message_id: message_id.to_string(),
             kind: kind.to_string(),
@@ -1058,6 +1141,7 @@ impl Db {
     ) -> Result<()> {
         let record = DeadNotification {
             chat_id: item.chat_id,
+            thread_id: item.thread_id,
             session_id: item.session_id.clone(),
             message_id: item.message_id.clone(),
             kind: item.kind.clone(),
@@ -1120,8 +1204,16 @@ impl Db {
     }
 }
 
-fn notification_key(chat_id: i64, session_id: &str, message_id: &str) -> String {
-    format!("{chat_id}{SEPARATOR}{session_id}{SEPARATOR}{message_id}")
+fn notification_key(
+    chat_id: i64,
+    thread_id: Option<i32>,
+    session_id: &str,
+    message_id: &str,
+) -> String {
+    let thread_id = thread_id
+        .map(|thread_id| thread_id.to_string())
+        .unwrap_or_default();
+    format!("{chat_id}{SEPARATOR}{thread_id}{SEPARATOR}{session_id}{SEPARATOR}{message_id}")
 }
 
 fn initialize(db: &Database) -> Result<()> {
@@ -1131,6 +1223,8 @@ fn initialize(db: &Database) -> Result<()> {
         let _ = write.open_table(BINDINGS)?;
         let _ = write.open_table(PAIRING)?;
         let _ = write.open_table(SESSIONS)?;
+        let _ = write.open_table(CONVERSATIONS)?;
+        let _ = write.open_table(SESSION_CONVERSATIONS)?;
         let _ = write.open_table(TELEGRAM_MESSAGES)?;
         let _ = write.open_table(PENDING)?;
         let _ = write.open_table(PROCESSED)?;
@@ -1138,7 +1232,81 @@ fn initialize(db: &Database) -> Result<()> {
         let _ = write.open_table(NOTIFICATION_OUTBOX)?;
         let _ = write.open_table(NOTIFICATION_DEAD)?;
     }
+    migrate_active_sessions(&write)?;
+    migrate_pending_requests(&write)?;
     write.commit()?;
+    Ok(())
+}
+
+fn migrate_pending_requests(write: &redb::WriteTransaction) -> Result<()> {
+    let mut updates = Vec::new();
+    {
+        let table = write.open_table(PENDING)?;
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let key = key.value().to_string();
+            let record: PendingRequest = decode(value.value())?;
+            let new_key = pending_key(
+                &record.request_id,
+                record.chat_id.unwrap_or(0),
+                record.thread_id,
+            );
+            if key != new_key {
+                updates.push((key, new_key, value.value().to_vec()));
+            }
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    let mut table = write.open_table(PENDING)?;
+    for (old_key, new_key, bytes) in updates {
+        table.remove(old_key.as_str())?;
+        table.insert(new_key.as_str(), bytes.as_slice())?;
+    }
+    Ok(())
+}
+
+fn migrate_active_sessions(write: &redb::WriteTransaction) -> Result<()> {
+    let mut active = Vec::new();
+    {
+        let kv = write.open_table(KV)?;
+        for entry in kv.iter()? {
+            let (key, value) = entry?;
+            let key = key.value().to_string();
+            let Some(chat_id) = key.strip_prefix("active_session:") else {
+                continue;
+            };
+            let Ok(chat_id) = chat_id.parse::<i64>() else {
+                continue;
+            };
+            let Ok(session_id) = std::str::from_utf8(value.value()) else {
+                continue;
+            };
+            active.push((key, chat_id, session_id.to_string()));
+        }
+    }
+    if active.is_empty() {
+        return Ok(());
+    }
+
+    let mut kv = write.open_table(KV)?;
+    let mut conversations = write.open_table(CONVERSATIONS)?;
+    let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
+    for (key, chat_id, session_id) in active {
+        let conversation = Conversation {
+            chat_id,
+            thread_id: None,
+        };
+        conversations.insert(
+            conversation_key(chat_id, None).as_str(),
+            session_id.as_bytes(),
+        )?;
+        let bytes = encode(&conversation)?;
+        sessions.insert(session_id.as_str(), bytes.as_slice())?;
+        kv.remove(key.as_str())?;
+    }
     Ok(())
 }
 
@@ -1182,12 +1350,18 @@ fn telegram_message_key(chat_id: i64, message_id: i32) -> String {
     format!("{chat_id}{SEPARATOR}{message_id}")
 }
 
-fn pending_key(request_id: &str, chat_id: i64) -> String {
-    format!("{request_id}{SEPARATOR}{chat_id}")
+fn pending_key(request_id: &str, chat_id: i64, thread_id: Option<i32>) -> String {
+    let thread_id = thread_id
+        .map(|thread_id| thread_id.to_string())
+        .unwrap_or_default();
+    format!("{request_id}{SEPARATOR}{chat_id}{SEPARATOR}{thread_id}")
 }
 
-fn active_session_key(chat_id: i64) -> String {
-    format!("active_session:{chat_id}")
+fn conversation_key(chat_id: i64, thread_id: Option<i32>) -> String {
+    match thread_id {
+        Some(thread_id) => format!("conversation:{chat_id}:{thread_id}"),
+        None => format!("conversation:{chat_id}"),
+    }
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -1255,6 +1429,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conversation_binding_roundtrip() {
+        let (_dir, db) = temp_db().await;
+        let conversation = Conversation {
+            chat_id: 7,
+            thread_id: Some(42),
+        };
+        assert_eq!(db.conversation_session(conversation).await.unwrap(), None);
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.conversation_session(conversation).await.unwrap(),
+            Some("ses_1".to_string())
+        );
+        assert_eq!(
+            db.conversation_for_session("ses_1").await.unwrap(),
+            Some(conversation)
+        );
+    }
+
+    #[tokio::test]
+    async fn rebinding_conversation_replaces_session_reverse_mapping() {
+        let (_dir, db) = temp_db().await;
+        let conversation = Conversation {
+            chat_id: 7,
+            thread_id: None,
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        db.set_conversation_session(conversation, "ses_2")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.conversation_session(conversation).await.unwrap(),
+            Some("ses_2".to_string())
+        );
+        assert_eq!(db.conversation_for_session("ses_1").await.unwrap(), None);
+        assert_eq!(
+            db.conversation_for_session("ses_2").await.unwrap(),
+            Some(conversation)
+        );
+
+        db.clear_session_conversation("ses_2").await.unwrap();
+        assert_eq!(db.conversation_session(conversation).await.unwrap(), None);
+        assert_eq!(db.conversation_for_session("ses_2").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn migrates_active_session_to_conversation_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        {
+            let db = Db::open(&path).unwrap();
+            db.run(|db| {
+                let write = db.begin_write()?;
+                {
+                    let mut kv = write.open_table(KV)?;
+                    kv.insert("active_session:7", b"ses_1".as_slice())?;
+                }
+                write.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let conversation = Conversation {
+            chat_id: 7,
+            thread_id: None,
+        };
+        assert_eq!(
+            db.conversation_session(conversation).await.unwrap(),
+            Some("ses_1".to_string())
+        );
+        assert_eq!(
+            db.conversation_for_session("ses_1").await.unwrap(),
+            Some(conversation)
+        );
+    }
+
+    #[tokio::test]
+    async fn migrates_pending_request_keys_to_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        {
+            let db = Db::open(&path).unwrap();
+            db.run(|db| {
+                let write = db.begin_write()?;
+                {
+                    let mut table = write.open_table(PENDING)?;
+                    let record = PendingRequest {
+                        request_id: "per_1".to_string(),
+                        kind: "permission".to_string(),
+                        session_id: "ses_1".to_string(),
+                        chat_id: Some(1),
+                        thread_id: None,
+                        message_id: Some(10),
+                        payload: None,
+                        created_at: 0,
+                    };
+                    let key = format!("per_1{SEPARATOR}1");
+                    let bytes = encode(&record)?;
+                    table.insert(key.as_str(), bytes.as_slice())?;
+                }
+                write.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn updates_session_by_id() {
         let (_dir, db) = temp_db().await;
         db.upsert_session(&session("i", "ses_1")).await.unwrap();
@@ -1311,6 +1614,7 @@ mod tests {
         let (key, created) = db
             .enqueue_notification(NewNotification {
                 chat_id: 1,
+                thread_id: None,
                 session_id: "ses_1",
                 message_id: "msg_1",
                 kind: "completion",
@@ -1324,6 +1628,7 @@ mod tests {
         let (same_key, created) = db
             .enqueue_notification(NewNotification {
                 chat_id: 1,
+                thread_id: None,
                 session_id: "ses_1",
                 message_id: "msg_1",
                 kind: "completion",
@@ -1357,6 +1662,7 @@ mod tests {
         let (_dir, db) = temp_db().await;
         db.enqueue_notification(NewNotification {
             chat_id: 1,
+            thread_id: None,
             session_id: "",
             message_id: "system:1",
             kind: "system",
@@ -1368,6 +1674,7 @@ mod tests {
         .unwrap();
         db.enqueue_notification(NewNotification {
             chat_id: 1,
+            thread_id: None,
             session_id: "ses_1",
             message_id: "msg_1",
             kind: "completion",
@@ -1390,6 +1697,7 @@ mod tests {
         let item = NotificationOutboxItem {
             key: "key".to_string(),
             chat_id: 1,
+            thread_id: None,
             session_id: "ses_1".to_string(),
             message_id: "msg_1".to_string(),
             kind: "completion".to_string(),
@@ -1429,51 +1737,185 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_requests_are_scoped_per_chat() {
+    async fn pending_requests_are_scoped_per_conversation() {
         let (_dir, db) = temp_db().await;
-        db.add_pending_request("per_1", "permission", "ses_1", Some(1), Some(10), None)
+        db.add_pending_request(
+            "per_1",
+            "permission",
+            "ses_1",
+            Some(1),
+            None,
+            Some(10),
+            None,
+        )
+        .await
+        .unwrap();
+        db.add_pending_request(
+            "per_1",
+            "permission",
+            "ses_1",
+            Some(2),
+            None,
+            Some(20),
+            None,
+        )
+        .await
+        .unwrap();
+        db.add_pending_request(
+            "per_2",
+            "question",
+            "ses_2",
+            Some(1),
+            Some(5),
+            Some(30),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.list_pending_requests().await.unwrap().len(), 3);
+        assert_eq!(
+            db.pending_request_count(Conversation {
+                chat_id: 1,
+                thread_id: None,
+            })
             .await
-            .unwrap();
-        db.add_pending_request("per_1", "permission", "ses_1", Some(2), Some(20), None)
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.pending_request_count(Conversation {
+                chat_id: 1,
+                thread_id: Some(5),
+            })
             .await
-            .unwrap();
-        assert_eq!(db.list_pending_requests().await.unwrap().len(), 2);
+            .unwrap(),
+            1
+        );
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: Some(5),
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: Some(5),
+                },
+                "per_2",
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
 
         assert!(
-            db.get_pending_request_for_chat("per_1", 1)
-                .await
-                .unwrap()
-                .is_some()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
         assert!(
-            db.get_pending_request_for_chat("per_1", 2)
-                .await
-                .unwrap()
-                .is_some()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 2,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
         assert!(
-            db.get_pending_request_for_chat("per_1", 3)
-                .await
-                .unwrap()
-                .is_none()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 3,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: Some(5),
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
 
-        let by_message = db.pending_request_for_message(2, 20).await.unwrap();
+        let by_message = db
+            .pending_request_for_message(
+                Conversation {
+                    chat_id: 2,
+                    thread_id: None,
+                },
+                20,
+            )
+            .await
+            .unwrap();
         assert_eq!(by_message.unwrap().request_id, "per_1");
 
         db.remove_pending_request("per_1").await.unwrap();
+        assert_eq!(db.list_pending_requests().await.unwrap().len(), 1);
+        assert!(
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: Some(5),
+                },
+                "per_2",
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        db.remove_pending_request("per_2").await.unwrap();
         assert!(db.list_pending_requests().await.unwrap().is_empty());
         assert!(
-            db.get_pending_request_for_chat("per_1", 1)
-                .await
-                .unwrap()
-                .is_none()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         assert!(
-            db.get_pending_request_for_chat("per_1", 2)
-                .await
-                .unwrap()
-                .is_none()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 2,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 

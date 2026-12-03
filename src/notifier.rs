@@ -6,7 +6,9 @@ use teloxide::{
     Bot,
     payloads::SendMessageSetters,
     prelude::Requester,
-    types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, MessageId},
+    types::{
+        ChatId, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, MessageId, ThreadId,
+    },
 };
 
 use crate::{
@@ -18,7 +20,7 @@ use crate::{
     },
     paste::PasteClient,
     render,
-    state::{Db, NewNotification, NotificationOutboxItem, SessionRecord},
+    state::{Conversation, Db, NewNotification, NotificationOutboxItem, SessionRecord},
 };
 
 const MAX_NOTIFICATION_ATTEMPTS: i64 = 50;
@@ -27,7 +29,7 @@ const MAX_NOTIFICATION_ATTEMPTS: i64 = 50;
 trait TelegramTransport: Send + Sync {
     async fn send_message(
         &self,
-        chat_id: i64,
+        conversation: Conversation,
         text: &str,
         markup: Option<&NotificationMarkup>,
     ) -> Result<i32>;
@@ -43,13 +45,13 @@ struct BotTransport {
 impl TelegramTransport for BotTransport {
     async fn send_message(
         &self,
-        chat_id: i64,
+        conversation: Conversation,
         text: &str,
         markup: Option<&NotificationMarkup>,
     ) -> Result<i32> {
         let mut request = self
             .bot
-            .send_message(ChatId(chat_id), text.to_string())
+            .send_message(ChatId(conversation.chat_id), text.to_string())
             .link_preview_options(LinkPreviewOptions {
                 is_disabled: true,
                 url: None,
@@ -57,6 +59,9 @@ impl TelegramTransport for BotTransport {
                 prefer_large_media: false,
                 show_above_text: false,
             });
+        if let Some(thread_id) = conversation.thread_id {
+            request = request.message_thread_id(ThreadId(MessageId(thread_id)));
+        }
         if let Some(markup) = markup {
             request = request.reply_markup(inline_markup(markup));
         }
@@ -139,7 +144,17 @@ impl Notifier {
             if item.next_attempt_at > now {
                 continue;
             }
-            if !self.db.is_bound(item.chat_id).await? {
+            let conversation = Conversation {
+                chat_id: item.chat_id,
+                thread_id: item.thread_id,
+            };
+            if !self.db.is_bound(conversation.chat_id).await? {
+                let _ = self.db.remove_notification(&item.key).await;
+                continue;
+            }
+            if !item.session_id.is_empty()
+                && self.db.conversation_for_session(&item.session_id).await? != Some(conversation)
+            {
                 let _ = self.db.remove_notification(&item.key).await;
                 continue;
             }
@@ -193,7 +208,7 @@ impl Notifier {
                 .and_then(|markup| serde_json::from_str::<NotificationMarkup>(markup).ok());
             match self
                 .send_chat_text(
-                    item.chat_id,
+                    conversation,
                     &item.session_id,
                     &item.kind,
                     &item.text,
@@ -204,6 +219,7 @@ impl Notifier {
                 Ok(messages) => {
                     if let Err(error) = self
                         .record_delivery(
+                            conversation,
                             &item.session_id,
                             &item.message_id,
                             &item.kind,
@@ -220,6 +236,7 @@ impl Notifier {
                     let reason = error.to_string();
                     tracing::warn!(
                         chat_id = item.chat_id,
+                        thread_id = item.thread_id,
                         session_id = %item.session_id,
                         attempts = item.attempts + 1,
                         %error,
@@ -229,6 +246,7 @@ impl Notifier {
                     if attempts >= MAX_NOTIFICATION_ATTEMPTS {
                         tracing::error!(
                             chat_id = item.chat_id,
+                            thread_id = item.thread_id,
                             session_id = %item.session_id,
                             "dropping notification after repeated failures"
                         );
@@ -402,18 +420,46 @@ impl Notifier {
         payload: Option<String>,
     ) -> Result<Vec<(i64, i32)>> {
         let mut sent = Vec::new();
-        let chats = self.db.bound_chats(&self.instance_id).await?;
-        if chats.is_empty() {
-            tracing::debug!(session_id, "no bound telegram chats; notification dropped");
+        let conversations = if session_id.is_empty() {
+            self.db
+                .bound_chats(&self.instance_id)
+                .await?
+                .into_iter()
+                .map(|chat_id| Conversation {
+                    chat_id,
+                    thread_id: None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            match self.db.conversation_for_session(session_id).await? {
+                Some(conversation) => vec![conversation],
+                None => {
+                    tracing::debug!(
+                        session_id,
+                        "no telegram conversation bound to session; notification dropped"
+                    );
+                    return Ok(sent);
+                }
+            }
+        };
+        if conversations.is_empty() {
+            tracing::debug!(
+                session_id,
+                "no bound telegram conversations; notification dropped"
+            );
             return Ok(sent);
         }
 
         let markup_json = markup.as_ref().map(serde_json::to_string).transpose()?;
-        for chat_id in chats {
+        for conversation in conversations {
+            if !self.db.is_bound(conversation.chat_id).await? {
+                continue;
+            }
             let (key, created) = self
                 .db
                 .enqueue_notification(NewNotification {
-                    chat_id,
+                    chat_id: conversation.chat_id,
+                    thread_id: conversation.thread_id,
                     session_id,
                     message_id: dedupe_id,
                     kind,
@@ -426,30 +472,38 @@ impl Notifier {
                 continue;
             }
             match self
-                .send_chat_text(chat_id, session_id, kind, text, markup.as_ref())
+                .send_chat_text(conversation, session_id, kind, text, markup.as_ref())
                 .await
             {
                 Ok(mut messages) => {
                     if let Err(error) = self
-                        .record_delivery(session_id, dedupe_id, kind, payload.as_deref(), &messages)
+                        .record_delivery(
+                            conversation,
+                            session_id,
+                            dedupe_id,
+                            kind,
+                            payload.as_deref(),
+                            &messages,
+                        )
                         .await
                     {
-                        tracing::warn!(%error, chat_id, "failed to record delivery");
+                        tracing::warn!(%error, chat_id = conversation.chat_id, "failed to record delivery");
                     }
                     sent.append(&mut messages);
                     if let Err(error) = self.db.remove_notification(&key).await {
-                        tracing::warn!(%error, chat_id, "failed to clear notification");
+                        tracing::warn!(%error, chat_id = conversation.chat_id, "failed to clear notification");
                     }
                 }
                 Err(error) => {
                     tracing::warn!(
-                        chat_id,
+                        chat_id = conversation.chat_id,
+                        thread_id = conversation.thread_id,
                         session_id,
                         %error,
                         "notification queued for retry"
                     );
                     if let Err(error) = self.db.increment_notification_attempts(&key).await {
-                        tracing::warn!(%error, chat_id, "failed to reschedule notification");
+                        tracing::warn!(%error, chat_id = conversation.chat_id, "failed to reschedule notification");
                     }
                 }
             }
@@ -460,6 +514,7 @@ impl Notifier {
 
     async fn record_delivery(
         &self,
+        conversation: Conversation,
         session_id: &str,
         dedupe_id: &str,
         kind: &str,
@@ -480,6 +535,7 @@ impl Notifier {
                             kind,
                             session_id,
                             Some(*chat_id),
+                            conversation.thread_id,
                             Some(*message_id),
                             payload,
                         )
@@ -517,7 +573,7 @@ impl Notifier {
 
     async fn send_chat_text(
         &self,
-        chat_id: i64,
+        conversation: Conversation,
         session_id: &str,
         kind: &str,
         text: &str,
@@ -529,13 +585,22 @@ impl Notifier {
 
         for (index, chunk) in chunks.iter().enumerate() {
             let markup = (index == last_index).then_some(markup).flatten();
-            match self.transport.send_message(chat_id, chunk, markup).await {
+            match self
+                .transport
+                .send_message(conversation, chunk, markup)
+                .await
+            {
                 Ok(message_id) => {
-                    sent.push((chat_id, message_id));
+                    sent.push((conversation.chat_id, message_id));
                     if !session_id.is_empty() {
                         let _ = self
                             .db
-                            .store_telegram_message(chat_id, message_id, session_id, kind)
+                            .store_telegram_message(
+                                conversation.chat_id,
+                                message_id,
+                                session_id,
+                                kind,
+                            )
                             .await;
                     }
                 }
@@ -563,11 +628,7 @@ fn request_is_pending(
 type NotificationMarkup = Vec<Vec<(String, String)>>;
 
 fn completion_markup(session_id: &str) -> NotificationMarkup {
-    vec![vec![
-        ("Reply".to_string(), format!("r:{session_id}")),
-        ("Mute".to_string(), format!("m:{session_id}")),
-        ("Sessions".to_string(), "s".to_string()),
-    ]]
+    vec![vec![("Mute".to_string(), format!("m:{session_id}"))]]
 }
 
 fn permission_markup(request_id: &str) -> NotificationMarkup {
@@ -640,6 +701,8 @@ mod tests {
 
     #[derive(Clone, Debug)]
     struct SentMessage {
+        chat_id: i64,
+        thread_id: Option<i32>,
         text: String,
         markup: Option<NotificationMarkup>,
     }
@@ -674,7 +737,7 @@ mod tests {
     impl TelegramTransport for FakeTransport {
         async fn send_message(
             &self,
-            _chat_id: i64,
+            conversation: Conversation,
             text: &str,
             markup: Option<&NotificationMarkup>,
         ) -> Result<i32> {
@@ -684,6 +747,8 @@ mod tests {
                 return Err(anyhow!("network down"));
             }
             state.sends.push(SentMessage {
+                chat_id: conversation.chat_id,
+                thread_id: conversation.thread_id,
                 text: text.to_string(),
                 markup: markup.cloned(),
             });
@@ -758,10 +823,20 @@ mod tests {
     #[tokio::test]
     async fn retries_completion_and_restores_markup() {
         let (_dir, db) = test_db().await;
+        db.set_conversation_session(
+            Conversation {
+                chat_id: 1,
+                thread_id: None,
+            },
+            "ses_1",
+        )
+        .await
+        .unwrap();
         let markup = serde_json::to_string(&completion_markup("ses_1")).unwrap();
         let (key, _) = db
             .enqueue_notification(NewNotification {
                 chat_id: 1,
+                thread_id: None,
                 session_id: "ses_1",
                 message_id: "msg_1",
                 kind: "completion",
@@ -792,6 +867,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_drops_notification_after_conversation_rebind() {
+        let (_dir, db) = test_db().await;
+        let conversation = Conversation {
+            chat_id: 1,
+            thread_id: None,
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        let (key, _) = db
+            .enqueue_notification(NewNotification {
+                chat_id: 1,
+                thread_id: None,
+                session_id: "ses_1",
+                message_id: "msg_1",
+                kind: "completion",
+                text: "done",
+                markup: None,
+                payload: None,
+            })
+            .await
+            .unwrap();
+        db.force_notification_due(&key).await.unwrap();
+        db.set_conversation_session(conversation, "ses_2")
+            .await
+            .unwrap();
+
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db.clone(),
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+        notifier.retry_notifications(10).await.unwrap();
+        assert!(db.list_notifications(10).await.unwrap().is_empty());
+        assert!(transport.sends().is_empty());
+    }
+
+    #[tokio::test]
+    async fn routes_session_notifications_to_their_conversation_topic() {
+        let (_dir, db) = test_db().await;
+        db.bind("i", 2, 2).await.unwrap();
+        db.set_conversation_session(
+            Conversation {
+                chat_id: 2,
+                thread_id: Some(10),
+            },
+            "ses_a",
+        )
+        .await
+        .unwrap();
+        db.set_conversation_session(
+            Conversation {
+                chat_id: 1,
+                thread_id: None,
+            },
+            "ses_b",
+        )
+        .await
+        .unwrap();
+        let session = SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_a".to_string(),
+            title: "A".to_string(),
+            directory: "/tmp".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "idle".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            updated_at: 0,
+        };
+
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db.clone(),
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+        notifier
+            .notify_completion(&session, "msg_a", Some("done"), None)
+            .await
+            .unwrap();
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].chat_id, 2);
+        assert_eq!(sends[0].thread_id, Some(10));
+
+        let mut unbound = session.clone();
+        unbound.session_id = "ses_unbound".to_string();
+        notifier
+            .notify_completion(&unbound, "msg_b", Some("done"), None)
+            .await
+            .unwrap();
+        assert_eq!(transport.sends().len(), 1);
+    }
+
+    #[tokio::test]
     async fn recreates_pending_request_and_drops_resolved_one() {
         let router = Router::new().route(
             "/permission",
@@ -805,6 +980,15 @@ mod tests {
         );
         let backend = v1_backend(spawn(router).await);
         let (_dir, db) = test_db().await;
+        db.set_conversation_session(
+            Conversation {
+                chat_id: 1,
+                thread_id: None,
+            },
+            "ses_1",
+        )
+        .await
+        .unwrap();
         db.upsert_session(&SessionRecord {
             instance_id: "i".to_string(),
             session_id: "ses_1".to_string(),
@@ -834,6 +1018,7 @@ mod tests {
         let (key, _) = db
             .enqueue_notification(NewNotification {
                 chat_id: 1,
+                thread_id: None,
                 session_id: "ses_1",
                 message_id: "per_1",
                 kind: "permission",
@@ -850,16 +1035,23 @@ mod tests {
         notifier.retry_notifications(10).await.unwrap();
         assert!(db.list_notifications(10).await.unwrap().is_empty());
         assert!(
-            db.get_pending_request_for_chat("per_1", 1)
-                .await
-                .unwrap()
-                .is_some()
+            db.get_pending_request(
+                Conversation {
+                    chat_id: 1,
+                    thread_id: None,
+                },
+                "per_1",
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
         assert_eq!(transport.sends().len(), 1);
 
         let (key, _) = db
             .enqueue_notification(NewNotification {
                 chat_id: 1,
+                thread_id: None,
                 session_id: "ses_1",
                 message_id: "per_2",
                 kind: "permission",

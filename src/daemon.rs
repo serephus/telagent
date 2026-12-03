@@ -444,6 +444,7 @@ async fn handle_event(state: &AppState, event: AgentEvent) -> Result<()> {
         }
         AgentEvent::SessionDeleted(session_id) => {
             state.db.update_state(&session_id, "deleted").await?;
+            state.db.clear_session_conversation(&session_id).await?;
             state
                 .db
                 .set_notification_pending(&session_id, false)

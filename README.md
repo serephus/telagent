@@ -5,8 +5,9 @@ A Telegram bridge for a local [opencode](https://opencode.ai) server.
 It lets you:
 
 - bind a Telegram chat to one local opencode instance,
+- give each private chat or forum topic its own opencode session,
 - receive a message when a session finishes or fails,
-- reply to that notification to send feedback back into the session,
+- reply to a session message to send feedback back into that session,
 - approve or deny opencode permission requests from Telegram,
 - answer opencode questions from Telegram.
 
@@ -150,6 +151,22 @@ once.
 If `telegram.allowedUserIds` is non-empty, only those Telegram users can bind
 and interact with the bot. An empty list relies on the pairing code alone.
 
+## Conversations and topics
+
+Each Telegram chat has one opencode session. In a forum supergroup, every topic
+is a separate conversation with its own session. A conversation's session is
+created automatically on its first direct message, or explicitly with `/new`.
+`/new` also rebinds the conversation to a fresh session. There is no active
+session selection and no `/use`; the conversation itself decides the session.
+
+All bot replies, command results, and exports go back to the originating topic.
+Session notifications are delivered only to the conversation bound to that
+session, not broadcast to every bound chat. Replying to a session message still
+targets that message's session, so historical sessions remain reachable.
+`/bind` and `/unbind` apply to the whole chat; topics inherit the chat's binding.
+Sessions created outside Telegram have no conversation and do not deliver
+notifications.
+
 ## Telegram commands
 
 ```text
@@ -158,8 +175,6 @@ and interact with the bot. An empty list relies on the pairing code alone.
 /new [DIRECTORY] [PROMPT]
 /compact [ID]
 /model [PROVIDER/MODEL]
-/sessions
-/use ID
 /status
 /mute [ID]
 /unmute [ID]
@@ -171,20 +186,23 @@ and interact with the bot. An empty list relies on the pairing code alone.
 
 Reply to any session message (notifications, "Started session ..." replies, and
 feedback acknowledgements) to send feedback to that session. Replies never fall
-back to the active session: if the replied-to message is not linked to a session,
-the bot returns an error. Send a direct message (not a reply) to use the active
-session from `/use`. Feedback that cannot be delivered immediately is queued and
-retried with exponential backoff; `/retry [ID]` reschedules queued feedback for a
-session, and `/status` reports queue depth, backend health, event/retry counters,
-stale sessions, and the last delivery error.
+back to the conversation's current session: if the replied-to message is not
+linked to a session, the bot returns an error. Send a direct message (not a
+reply) to use the conversation's session; if it has none, the bot creates one.
+Feedback that cannot be delivered immediately is queued and retried with
+exponential backoff; `/retry [ID]` reschedules queued feedback for a session,
+and `/status` reports queue depth, backend health, event/retry counters, stale
+sessions, and the last delivery error.
 
 Commands with a session target use an explicit ID or the replied-to session.
-When sent as a reply they never fall back to the active session. `/status` shows
-the active session with a `*` and reports pending requests.
+When sent as a reply they never fall back to the conversation session. For a
+direct message they use the conversation's session. `/status` shows that session
+and reports pending requests for the conversation.
 
 `/export` uploads the entire session history to the configured cocoon pastebin
 and replies with the URL(s). It uses an explicit session ID, the replied-to
-session, or the active session for a direct message. The paste title defaults to the session title
+session, or the conversation's session for a direct message. The paste title
+defaults to the session title
 and can be overridden with `--title`. The paste is revealed immediately by
 default; `--reveal` accepts a cocoon publish time such as `2030-01-01`,
 `2030-01-01 00:00`, or `2030-01-01T00:00:00Z` (UTC). Quote values that contain
@@ -199,10 +217,11 @@ multiple pastes, preferring user-message boundaries. Every part repeats the
 session title, ID, directory, and part number at the top. Individual messages
 larger than the limit are split at newline or character boundaries.
 
-`/new` creates a session and makes it active. Missing directories are created.
-Without a directory it uses the active session's directory, then
-`opencode.directory`, then the server default. Relative paths resolve against
-the active or configured directory, and `~/` expands to your home directory.
+`/new` creates a session and binds it to this chat or topic. Missing directories
+are created. Without a directory it uses this conversation's current session
+directory, then `opencode.directory`, then the server default. Relative paths
+resolve against the conversation or configured directory, and `~/` expands to
+your home directory.
 The first argument is the directory; the rest is sent as the first prompt.
 Quote paths that contain spaces:
 
@@ -212,26 +231,24 @@ Quote paths that contain spaces:
 ```
 
 `/compact` compacts the session given by ID, the replied-to session, or the
-active session for a direct message.
+conversation's session for a direct message.
 
 `/model` shows the target session's current model and the available providers.
 Use `/model PROVIDER` to list that provider's models, and
-`/model PROVIDER/MODEL` to switch the replied-to session, or the active session
-for a direct message. The switch applies from the next model call onward.
+`/model PROVIDER/MODEL` to switch the replied-to session, or the conversation's
+session for a direct message. The switch applies from the next model call
+onward.
 Both the V1 and V2 backends are supported; the V1 backend records the switch by
 sending a synthetic no-reply prompt that carries the selected model.
 
-Notifications also include inline buttons:
-
-- `Reply` selects the session for the next message.
-- `Mute` suppresses completion notifications for that session.
-- `Sessions` lists recent sessions.
+Notifications also include a `Mute` inline button that suppresses completion
+notifications for that session.
 
 Completion notifications include the model and context usage when opencode
 reports it.
 
 Completion, error, permission, and question notifications are written to a
-durable per-chat outbox before they are sent. If Telegram or the proxy is
+durable per-conversation outbox before they are sent. If Telegram or the proxy is
 unavailable, delivery is retried with exponential backoff instead of being
 dropped. Permission and question requests become answerable only after their
 message is delivered, and retries re-check opencode first so already-resolved

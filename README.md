@@ -163,6 +163,9 @@ All bot replies, command results, and exports go back to the originating topic.
 Session notifications are delivered only to the conversation bound to that
 session, not broadcast to every bound chat. Replying to a session message still
 targets that message's session, so historical sessions remain reachable.
+Automatically created sessions use `opencode.directory`, then the server
+default; use `/new DIRECTORY` to choose another directory. Rebinding a
+conversation with `/new` stops notifications from the previous session.
 `/bind` and `/unbind` apply to the whole chat; topics inherit the chat's binding.
 Sessions created outside Telegram have no conversation and do not deliver
 notifications.

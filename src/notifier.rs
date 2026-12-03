@@ -152,6 +152,12 @@ impl Notifier {
                 let _ = self.db.remove_notification(&item.key).await;
                 continue;
             }
+            if !item.session_id.is_empty()
+                && self.db.conversation_for_session(&item.session_id).await? != Some(conversation)
+            {
+                let _ = self.db.remove_notification(&item.key).await;
+                continue;
+            }
 
             self.runtime.inc_notification_retry();
             if matches!(item.kind.as_str(), "permission" | "question") {
@@ -858,6 +864,45 @@ mod tests {
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].text, "done");
         assert_eq!(sends[0].markup, Some(completion_markup("ses_1")));
+    }
+
+    #[tokio::test]
+    async fn retry_drops_notification_after_conversation_rebind() {
+        let (_dir, db) = test_db().await;
+        let conversation = Conversation {
+            chat_id: 1,
+            thread_id: None,
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        let (key, _) = db
+            .enqueue_notification(NewNotification {
+                chat_id: 1,
+                thread_id: None,
+                session_id: "ses_1",
+                message_id: "msg_1",
+                kind: "completion",
+                text: "done",
+                markup: None,
+                payload: None,
+            })
+            .await
+            .unwrap();
+        db.force_notification_due(&key).await.unwrap();
+        db.set_conversation_session(conversation, "ses_2")
+            .await
+            .unwrap();
+
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db.clone(),
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+        notifier.retry_notifications(10).await.unwrap();
+        assert!(db.list_notifications(10).await.unwrap().is_empty());
+        assert!(transport.sends().is_empty());
     }
 
     #[tokio::test]

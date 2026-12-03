@@ -23,6 +23,7 @@ pub type HandlerResult = ResponseResult<()>;
 
 const LIST_PAGE_SIZE: usize = 5;
 const MODEL_PAGE_SIZE: usize = 8;
+const TOPIC_LINK_TTL_SECS: u64 = 60;
 
 #[derive(Clone, Copy)]
 struct ChatTarget {
@@ -195,6 +196,7 @@ async fn handle_message(bot: &Bot, state: &AppState, message: &Message) -> Resul
             conversation,
         )
         .await?;
+        delete_command_message(state, message).await;
         return Ok(());
     }
 
@@ -1145,10 +1147,8 @@ async fn switch_model_from_callback(
     bot: &Bot,
     state: &AppState,
     target: ChatTarget,
-    page: usize,
     index: usize,
     session_id: Option<&str>,
-    edit: Option<MessageId>,
 ) -> Result<()> {
     let Some(session_id) = session_id else {
         send(
@@ -1180,13 +1180,19 @@ async fn switch_model_from_callback(
         provider_id: model.provider_id.clone(),
         model_id: model.model_id.clone(),
     };
+    let reference = model.reference();
     match state
         .backend
         .switch_model(session_id, &directory, &model_ref)
         .await
     {
         Ok(()) => {
-            send_model_list(bot, state, target, page, Some(session_id), edit).await?;
+            send(
+                bot,
+                target,
+                format!("Model switched to {reference}\nSession: {session_id}"),
+            )
+            .await?;
         }
         Err(error) => {
             send(bot, target, format!("Model switch failed: {error}")).await?;
@@ -1282,14 +1288,29 @@ async fn send_topic_link(
     let url = reqwest::Url::parse(&topic_url(conversation.chat_id, thread_id))?;
     let markup =
         InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::url("Open topic", url)]]);
-    send_markup(
+    let message = send_markup(
         bot,
         target,
         format!("Session {session_id} is in topic {thread_id}."),
         markup,
     )
     .await?;
+    schedule_button_removal(bot.clone(), target.chat_id, message.id);
     Ok(())
+}
+
+fn schedule_button_removal(bot: Bot, chat_id: ChatId, message_id: MessageId) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(TOPIC_LINK_TTL_SECS)).await;
+        if let Err(error) = bot.edit_message_reply_markup(chat_id, message_id).await {
+            tracing::debug!(
+                chat_id = chat_id.0,
+                message_id = message_id.0,
+                %error,
+                "failed to remove scheduled inline keyboard"
+            );
+        }
+    });
 }
 
 fn topic_url(chat_id: i64, thread_id: i32) -> String {
@@ -1302,6 +1323,22 @@ fn callback_message_id(callback: &CallbackQuery) -> Option<MessageId> {
     match &callback.message {
         Some(MaybeInaccessibleMessage::Regular(message)) => Some(message.id),
         _ => None,
+    }
+}
+
+async fn delete_command_message(state: &AppState, message: &Message) {
+    state
+        .notifier
+        .delete_telegram_message(Some(message.chat.id.0), Some(message.id.0))
+        .await;
+}
+
+async fn delete_callback_message(state: &AppState, callback: &CallbackQuery) {
+    if let Some(MaybeInaccessibleMessage::Regular(message)) = &callback.message {
+        state
+            .notifier
+            .delete_telegram_message(Some(message.chat.id.0), Some(message.id.0))
+            .await;
     }
 }
 
@@ -1422,6 +1459,7 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
             send_session_list(bot, state, target, page, callback_message_id(callback)).await?;
         }
         ["s", session_id] => {
+            delete_callback_message(state, callback).await;
             if let Some(session) = load_session(state, session_id).await? {
                 open_session_topic(bot, state, target, &session).await?;
             } else {
@@ -1442,15 +1480,14 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
             )
             .await?;
         }
-        ["ms", page, index, session] => {
+        ["ms", _page, index, session] => {
+            delete_callback_message(state, callback).await;
             switch_model_from_callback(
                 bot,
                 state,
                 target,
-                page.parse().unwrap_or(0),
                 index.parse().unwrap_or(0),
                 callback_session(session),
-                callback_message_id(callback),
             )
             .await?;
         }

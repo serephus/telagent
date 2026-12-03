@@ -5,7 +5,7 @@ A Telegram bridge for a local [opencode](https://opencode.ai) server.
 It lets you:
 
 - bind a Telegram chat to one local opencode instance,
-- give each private chat or forum topic its own opencode session,
+- give each forum topic its own opencode session, with an unbound General/private area for the rest,
 - receive a message when a session finishes or fails,
 - reply to a session message to send feedback back into that session,
 - approve or deny opencode permission requests from Telegram,
@@ -104,6 +104,7 @@ homeManager = { pkgs, osConfig, ... }: {
     enable = true;
 
     opencode.url = "http://127.0.0.1:4096";
+    # opencode.directory = "/home/me/dev";
     # opencode.passwordFile = osConfig.vaultix.secrets.opencode-server.path;
 
     telegram.botTokenFile =
@@ -153,22 +154,53 @@ and interact with the bot. An empty list relies on the pairing code alone.
 
 ## Conversations and topics
 
-Each Telegram chat has one opencode session. In a forum supergroup, every topic
-is a separate conversation with its own session. A conversation's session is
-created automatically on its first direct message, or explicitly with `/new`.
-`/new` also rebinds the conversation to a fresh session. There is no active
-session selection and no `/use`; the conversation itself decides the session.
+A forum topic can be bound to one opencode session. Notifications for that
+session arrive in the topic, and direct messages in the topic go to it.
 
-All bot replies, command results, and exports go back to the originating topic.
-Session notifications are delivered only to the conversation bound to that
-session, not broadcast to every bound chat. Replying to a session message still
-targets that message's session, so historical sessions remain reachable.
-Automatically created sessions use `opencode.directory`, then the server
-default; use `/new DIRECTORY` to choose another directory. Rebinding a
-conversation with `/new` stops notifications from the previous session.
+General, private chats, and chats without topics are the **unbound area**. They
+can hold any number of sessions that do not have a topic. `/new` there creates an
+unbound session that stays in General/private; its notifications and reply
+targets appear there. Plain messages there are refused because there is no
+active session to choose — reply to a session message instead.
+
+There is no active session and no `/use`. Commands with a session target resolve
+from the topic-bound session, an explicit ID, and the replied-to session. All
+three are optional; if none is available or they point to different sessions,
+the command errors instead of guessing.
+
 `/bind` and `/unbind` apply to the whole chat; topics inherit the chat's binding.
-Sessions created outside Telegram have no conversation and do not deliver
-notifications.
+
+### General, /list, and /topic
+
+General is the management and unbound-session area. The bot needs administrator
+rights with **Manage Topics** to create topics.
+
+- `/new [DIRECTORY] [PROMPT]` creates an unbound session in General. In a normal
+  topic it creates and binds a session to that topic, unless the topic is
+  already bound — then it refuses and keeps the existing session.
+- `/list` shows five newest sessions per page with a button per session.
+  Tapping a session creates its forum topic if missing, or opens the existing
+  one. Use `◀ Newer` / `Older ▶` to page.
+- `/topic ID` creates or opens a topic for a session. It accepts an explicit
+  session ID, a replied-to session, or this topic's bound session; it errors if
+  they are missing or conflict. It requires a forum.
+- `/status` and `/help` work normally.
+- Plain messages are refused; use `/new`, `/list`, `/topic`, or reply to a
+  session message.
+
+Tapping an existing topic returns an **Open topic** URL button using
+`t.me/c/<chat>/<thread>`. Bots cannot force the client to navigate; the button
+does that when tapped.
+
+If the bot cannot create topics, create one manually and run `/new` inside it.
+
+Sessions started outside Telegram have no conversation and no home area until
+you bind them with `/topic` or run `/new` in a manually created topic. Unbound
+session notifications are sent to their home General/private chat. Closing a
+topic drops that session's queued notifications and suppresses further ones
+until the topic is reopened. If a topic is deleted, the next send fails; telagent
+unbinds the session and falls back to General. When a bound session is deleted,
+telagent closes its forum topic.
 
 ## Telegram commands
 
@@ -178,6 +210,8 @@ notifications.
 /new [DIRECTORY] [PROMPT]
 /compact [ID]
 /model [PROVIDER/MODEL]
+/list
+/topic ID
 /status
 /mute [ID]
 /unmute [ID]
@@ -189,23 +223,28 @@ notifications.
 
 Reply to any session message (notifications, "Started session ..." replies, and
 feedback acknowledgements) to send feedback to that session. Replies never fall
-back to the conversation's current session: if the replied-to message is not
-linked to a session, the bot returns an error. Send a direct message (not a
-reply) to use the conversation's session; if it has none, the bot creates one.
-Feedback that cannot be delivered immediately is queued and retried with
-exponential backoff; `/retry [ID]` reschedules queued feedback for a session,
-and `/status` reports queue depth, backend health, event/retry counters, stale
-sessions, and the last delivery error.
+back to a conversation session: if the replied-to message is not linked to a
+session, the bot returns an error. Feedback that cannot be delivered immediately
+is queued and retried with exponential backoff; `/retry [ID]` reschedules queued
+feedback for a session, and `/status` reports queue depth, backend health,
+event/retry counters, stale sessions, and the last delivery error.
 
-Commands with a session target use an explicit ID or the replied-to session.
-When sent as a reply they never fall back to the conversation session. For a
-direct message they use the conversation's session. `/status` shows that session
-and reports pending requests for the conversation.
+Commands with a session target resolve from the topic-bound session, an
+explicit ID, and the replied-to session. All three are optional. If exactly one
+session is named, it is used. If none is named, or if they name different
+sessions, the command returns an error instead of guessing. `/status` shows the
+topic-bound session and reports pending requests for the conversation.
+
+`/list` lists sessions with buttons; use it to open a topic for a session.
+
+`/topic ID` creates or opens a forum topic for an existing session. It works for
+sessions started locally in opencode as well as sessions created by telagent.
 
 `/export` uploads the entire session history to the configured cocoon pastebin
 and replies with the URL(s). It uses an explicit session ID, the replied-to
-session, or the conversation's session for a direct message. The paste title
-defaults to the session title
+session, or the topic's session for a direct message in a bound topic. In
+General or a private chat, use an explicit ID or reply. The paste title defaults
+to the session title
 and can be overridden with `--title`. The paste is revealed immediately by
 default; `--reveal` accepts a cocoon publish time such as `2030-01-01`,
 `2030-01-01 00:00`, or `2030-01-01T00:00:00Z` (UTC). Quote values that contain
@@ -220,10 +259,13 @@ multiple pastes, preferring user-message boundaries. Every part repeats the
 session title, ID, directory, and part number at the top. Individual messages
 larger than the limit are split at newline or character boundaries.
 
-`/new` creates a session and binds it to this chat or topic. Missing directories
-are created. Without a directory it uses this conversation's current session
-directory, then `opencode.directory`, then the server default. Relative paths
-resolve against the conversation or configured directory, and `~/` expands to
+`/new` creates a session. In a normal topic it binds that topic, unless the
+topic is already bound — then it refuses and keeps the existing session. In
+General or a private/non-forum chat it creates an unbound session that stays in
+that area.
+Missing directories are created. Without a directory it uses the topic's current
+session directory, then `opencode.directory`, then the server default. Relative
+paths resolve against the topic or configured directory, and `~/` expands to
 your home directory.
 The first argument is the directory; the rest is sent as the first prompt.
 Quote paths that contain spaces:
@@ -234,13 +276,12 @@ Quote paths that contain spaces:
 ```
 
 `/compact` compacts the session given by ID, the replied-to session, or the
-conversation's session for a direct message.
+topic's session for a direct message in a bound topic.
 
 `/model` shows the target session's current model and the available providers.
 Use `/model PROVIDER` to list that provider's models, and
-`/model PROVIDER/MODEL` to switch the replied-to session, or the conversation's
-session for a direct message. The switch applies from the next model call
-onward.
+`/model PROVIDER/MODEL` to switch the replied-to session, or the topic's session
+for a direct message. The switch applies from the next model call onward.
 Both the V1 and V2 backends are supported; the V1 backend records the switch by
 sending a synthetic no-reply prompt that carries the selected model.
 

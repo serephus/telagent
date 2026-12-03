@@ -44,6 +44,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Show or switch the session model",
     },
     CommandSpec {
+        name: "list",
+        usage: "",
+        description: "List sessions",
+    },
+    CommandSpec {
+        name: "topic",
+        usage: "ID",
+        description: "Create or open a topic for a session",
+    },
+    CommandSpec {
         name: "status",
         usage: "",
         description: "Show this conversation and bot state",
@@ -92,6 +102,7 @@ pub fn help_text() -> String {
         text.push('\n');
     }
     text.push_str("\nReply to a session message to send feedback.");
+    text.push_str("\nUse /list and /topic in #General.");
     text
 }
 

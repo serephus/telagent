@@ -133,6 +133,7 @@ impl AppState {
                 .map(|s| s.notification_pending)
                 .unwrap_or(false),
             muted: existing.as_ref().map(|s| s.muted).unwrap_or(false),
+            topic_closed: existing.as_ref().map(|s| s.topic_closed).unwrap_or(false),
             updated_at: existing.as_ref().map(|s| s.updated_at).unwrap_or(0),
         };
 
@@ -156,6 +157,7 @@ impl AppState {
             last_notified_message_id: None,
             notification_pending: false,
             muted: false,
+            topic_closed: false,
             updated_at: 0,
         };
         self.db.upsert_session(&session).await?;

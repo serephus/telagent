@@ -36,6 +36,9 @@ let
     // lib.optionalAttrs (cfg.opencode.passwordFile != null) {
       password_file = cfg.opencode.passwordFile;
     }
+    // lib.optionalAttrs (cfg.opencode.directory != null) {
+      directory = cfg.opencode.directory;
+    }
     // lib.optionalAttrs (cfg.opencode.serviceFile != null) {
       service_file = cfg.opencode.serviceFile;
     };
@@ -162,6 +165,12 @@ in
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = "Path to the opencode V2 service.json. Defaults to ~/.local/state/opencode/service.json.";
+      };
+
+      directory = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Default directory for auto-created sessions and /new when no directory is given.";
       };
 
       healthIntervalSecs = lib.mkOption {

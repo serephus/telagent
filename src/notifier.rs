@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use teloxide::{
     Bot,
@@ -35,6 +35,10 @@ trait TelegramTransport: Send + Sync {
     ) -> Result<i32>;
 
     async fn delete_message(&self, chat_id: i64, message_id: i32) -> Result<()>;
+
+    async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i32>;
+
+    async fn close_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()>;
 }
 
 struct BotTransport {
@@ -71,6 +75,21 @@ impl TelegramTransport for BotTransport {
     async fn delete_message(&self, chat_id: i64, message_id: i32) -> Result<()> {
         self.bot
             .delete_message(ChatId(chat_id), MessageId(message_id))
+            .await?;
+        Ok(())
+    }
+
+    async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i32> {
+        let topic = self
+            .bot
+            .create_forum_topic(ChatId(chat_id), name.to_string())
+            .await?;
+        Ok(topic.thread_id.0.0)
+    }
+
+    async fn close_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()> {
+        self.bot
+            .close_forum_topic(ChatId(chat_id), ThreadId(MessageId(thread_id)))
             .await?;
         Ok(())
     }
@@ -152,11 +171,30 @@ impl Notifier {
                 let _ = self.db.remove_notification(&item.key).await;
                 continue;
             }
-            if !item.session_id.is_empty()
-                && self.db.conversation_for_session(&item.session_id).await? != Some(conversation)
-            {
-                let _ = self.db.remove_notification(&item.key).await;
-                continue;
+            if !item.session_id.is_empty() {
+                let session = self
+                    .db
+                    .get_session(&self.instance_id, &item.session_id)
+                    .await?;
+                if session.as_ref().is_some_and(|session| session.topic_closed) {
+                    let _ = self.db.remove_notification(&item.key).await;
+                    continue;
+                }
+                let expected = match self.db.conversation_for_session(&item.session_id).await? {
+                    Some(conversation) => Some(conversation),
+                    None => self
+                        .db
+                        .session_home(&item.session_id)
+                        .await?
+                        .map(|chat_id| Conversation {
+                            chat_id,
+                            thread_id: None,
+                        }),
+                };
+                if expected != Some(conversation) {
+                    let _ = self.db.remove_notification(&item.key).await;
+                    continue;
+                }
             }
 
             self.runtime.inc_notification_retry();
@@ -234,6 +272,37 @@ impl Notifier {
                 }
                 Err(error) => {
                     let reason = error.to_string();
+                    if !item.session_id.is_empty()
+                        && item.thread_id.is_some()
+                        && topic_missing(&error)
+                    {
+                        let home = self
+                            .db
+                            .session_home(&item.session_id)
+                            .await?
+                            .unwrap_or(item.chat_id);
+                        tracing::warn!(
+                            chat_id = item.chat_id,
+                            thread_id = item.thread_id,
+                            session_id = %item.session_id,
+                            %error,
+                            "session topic is missing during retry; falling back to General"
+                        );
+                        self.db.set_session_home(&item.session_id, home).await?;
+                        self.db.clear_session_conversation(&item.session_id).await?;
+                        self.db.set_topic_closed(&item.session_id, false).await?;
+                        let _ = self.db.remove_notification(&item.key).await;
+                        self.notify_chats(
+                            &item.session_id,
+                            &item.message_id,
+                            &item.kind,
+                            &item.text,
+                            markup,
+                            item.payload.clone(),
+                        )
+                        .await?;
+                        continue;
+                    }
                     tracing::warn!(
                         chat_id = item.chat_id,
                         thread_id = item.thread_id,
@@ -377,6 +446,59 @@ impl Notifier {
         }
     }
 
+    pub async fn create_session_topic(
+        &self,
+        chat_id: i64,
+        session: &SessionRecord,
+        verb: &str,
+    ) -> Result<Conversation> {
+        if !self.db.is_bound(chat_id).await? {
+            bail!("chat is not bound");
+        }
+
+        let name = topic_name(session);
+        let thread_id = self.transport.create_forum_topic(chat_id, &name).await?;
+        let conversation = Conversation {
+            chat_id,
+            thread_id: Some(thread_id),
+        };
+        self.db
+            .clear_session_conversation(&session.session_id)
+            .await?;
+        self.db
+            .set_conversation_session(conversation, &session.session_id)
+            .await?;
+
+        let text = format!(
+            "{verb} session\nTitle: {}\nDirectory: {}\nSession: {}",
+            render::session_title(session),
+            session.directory,
+            session.session_id
+        );
+        if let Err(error) = self
+            .send_chat_text(conversation, &session.session_id, "attached", &text, None)
+            .await
+        {
+            tracing::warn!(
+                chat_id,
+                thread_id,
+                session_id = %session.session_id,
+                %error,
+                "failed to send session topic starter"
+            );
+        }
+        Ok(conversation)
+    }
+
+    pub async fn close_topic(&self, conversation: Conversation) -> Result<()> {
+        let Some(thread_id) = conversation.thread_id else {
+            return Ok(());
+        };
+        self.transport
+            .close_forum_topic(conversation.chat_id, thread_id)
+            .await
+    }
+
     pub async fn notify_created(&self, session: &SessionRecord) -> Result<Vec<(i64, i32)>> {
         let text = self
             .prepare_text(
@@ -420,7 +542,7 @@ impl Notifier {
         payload: Option<String>,
     ) -> Result<Vec<(i64, i32)>> {
         let mut sent = Vec::new();
-        let conversations = if session_id.is_empty() {
+        let mut conversations = if session_id.is_empty() {
             self.db
                 .bound_chats(&self.instance_id)
                 .await?
@@ -431,15 +553,26 @@ impl Notifier {
                 })
                 .collect::<Vec<_>>()
         } else {
+            let session = self.db.get_session(&self.instance_id, session_id).await?;
+            if session.as_ref().is_some_and(|session| session.topic_closed) {
+                tracing::debug!(session_id, "session topic is closed; notification dropped");
+                return Ok(sent);
+            }
             match self.db.conversation_for_session(session_id).await? {
                 Some(conversation) => vec![conversation],
-                None => {
-                    tracing::debug!(
-                        session_id,
-                        "no telegram conversation bound to session; notification dropped"
-                    );
-                    return Ok(sent);
-                }
+                None => match self.db.session_home(session_id).await? {
+                    Some(chat_id) => vec![Conversation {
+                        chat_id,
+                        thread_id: None,
+                    }],
+                    None => {
+                        tracing::debug!(
+                            session_id,
+                            "session has no conversation or home chat; notification dropped"
+                        );
+                        return Ok(sent);
+                    }
+                },
             }
         };
         if conversations.is_empty() {
@@ -451,7 +584,7 @@ impl Notifier {
         }
 
         let markup_json = markup.as_ref().map(serde_json::to_string).transpose()?;
-        for conversation in conversations {
+        while let Some(conversation) = conversations.pop() {
             if !self.db.is_bound(conversation.chat_id).await? {
                 continue;
             }
@@ -495,6 +628,32 @@ impl Notifier {
                     }
                 }
                 Err(error) => {
+                    if !session_id.is_empty()
+                        && conversation.thread_id.is_some()
+                        && topic_missing(&error)
+                    {
+                        let home = self
+                            .db
+                            .session_home(session_id)
+                            .await?
+                            .unwrap_or(conversation.chat_id);
+                        tracing::warn!(
+                            chat_id = conversation.chat_id,
+                            thread_id = conversation.thread_id,
+                            session_id,
+                            %error,
+                            "session topic is missing; falling back to General"
+                        );
+                        self.db.set_session_home(session_id, home).await?;
+                        self.db.clear_session_conversation(session_id).await?;
+                        self.db.set_topic_closed(session_id, false).await?;
+                        let _ = self.db.remove_notification(&key).await;
+                        conversations.push(Conversation {
+                            chat_id: home,
+                            thread_id: None,
+                        });
+                        continue;
+                    }
                     tracing::warn!(
                         chat_id = conversation.chat_id,
                         thread_id = conversation.thread_id,
@@ -627,6 +786,43 @@ fn request_is_pending(
 
 type NotificationMarkup = Vec<Vec<(String, String)>>;
 
+fn topic_missing(error: &anyhow::Error) -> bool {
+    let message = error.to_string().to_lowercase();
+    message.contains("message thread not found")
+        || message.contains("thread not found")
+        || message.contains("topic deleted")
+        || message.contains("topic_deleted")
+        || message.contains("topic not found")
+}
+
+fn topic_name(session: &SessionRecord) -> String {
+    let title = session.title.trim();
+    let base = if !title.is_empty() {
+        title.to_string()
+    } else {
+        let directory = std::path::Path::new(&session.directory)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .trim();
+        if directory.is_empty() {
+            format!(
+                "Session {}",
+                session.session_id.chars().take(8).collect::<String>()
+            )
+        } else {
+            directory.to_string()
+        }
+    };
+    let single_line = base.replace(['\n', '\r'], " ");
+    let name: String = single_line.trim().chars().take(128).collect();
+    if name.is_empty() {
+        "Session".to_string()
+    } else {
+        name
+    }
+}
+
 fn completion_markup(session_id: &str) -> NotificationMarkup {
     vec![vec![("Mute".to_string(), format!("m:{session_id}"))]]
 }
@@ -711,6 +907,8 @@ mod tests {
         fail_next: bool,
         sends: Vec<SentMessage>,
         deleted: Vec<(i64, i32)>,
+        topics: Vec<(i64, String)>,
+        closed_topics: Vec<(i64, i32)>,
     }
 
     struct FakeTransport {
@@ -724,12 +922,22 @@ mod tests {
                     fail_next,
                     sends: Vec::new(),
                     deleted: Vec::new(),
+                    topics: Vec::new(),
+                    closed_topics: Vec::new(),
                 }),
             }
         }
 
         fn sends(&self) -> Vec<SentMessage> {
             self.state.lock().unwrap().sends.clone()
+        }
+
+        fn topics(&self) -> Vec<(i64, String)> {
+            self.state.lock().unwrap().topics.clone()
+        }
+
+        fn closed_topics(&self) -> Vec<(i64, i32)> {
+            self.state.lock().unwrap().closed_topics.clone()
         }
     }
 
@@ -761,6 +969,21 @@ mod tests {
                 .unwrap()
                 .deleted
                 .push((chat_id, message_id));
+            Ok(())
+        }
+
+        async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i32> {
+            let mut state = self.state.lock().unwrap();
+            state.topics.push((chat_id, name.to_string()));
+            Ok(500 + state.topics.len() as i32)
+        }
+
+        async fn close_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .closed_topics
+                .push((chat_id, thread_id));
             Ok(())
         }
     }
@@ -805,6 +1028,32 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         format!("http://{address}")
+    }
+
+    #[test]
+    fn topic_names_use_title_then_directory_then_session_id() {
+        let mut session = SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_1234567890".to_string(),
+            title: "Demo\nsession".to_string(),
+            directory: "/tmp/project".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "idle".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            topic_closed: false,
+            updated_at: 0,
+        };
+        assert_eq!(topic_name(&session), "Demo session");
+
+        session.title.clear();
+        assert_eq!(topic_name(&session), "project");
+
+        session.directory.clear();
+        assert_eq!(topic_name(&session), "Session ses_1234");
     }
 
     #[test]
@@ -867,7 +1116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_drops_notification_after_conversation_rebind() {
+    async fn retry_falls_back_to_general_after_conversation_rebind() {
         let (_dir, db) = test_db().await;
         let conversation = Conversation {
             chat_id: 1,
@@ -902,7 +1151,151 @@ mod tests {
         );
         notifier.retry_notifications(10).await.unwrap();
         assert!(db.list_notifications(10).await.unwrap().is_empty());
-        assert!(transport.sends().is_empty());
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].chat_id, 1);
+        assert_eq!(sends[0].thread_id, None);
+    }
+
+    #[test]
+    fn detects_missing_topic_errors() {
+        assert!(topic_missing(&anyhow!(
+            "opencode v2 request failed with 400 Bad Request: message thread not found"
+        )));
+        assert!(topic_missing(&anyhow!("Bad Request: TOPIC_DELETED")));
+        assert!(!topic_missing(&anyhow!("network down")));
+    }
+
+    #[tokio::test]
+    async fn closed_topic_drops_notifications() {
+        let (_dir, db) = test_db().await;
+        let conversation = Conversation {
+            chat_id: 1,
+            thread_id: Some(5),
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        db.upsert_session(&SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_1".to_string(),
+            title: "Closed".to_string(),
+            directory: "/tmp".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "idle".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            topic_closed: true,
+            updated_at: 0,
+        })
+        .await
+        .unwrap();
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db,
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+        notifier.notify_system("system notice").await.unwrap();
+        // System notices are chat-level and still delivered.
+        assert_eq!(transport.sends().len(), 1);
+
+        let session = SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_1".to_string(),
+            title: "Closed".to_string(),
+            directory: "/tmp".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "idle".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            topic_closed: true,
+            updated_at: 0,
+        };
+        notifier
+            .notify_completion(&session, "msg_1", Some("done"), None)
+            .await
+            .unwrap();
+        assert_eq!(transport.sends().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn creates_session_topic_and_maps_its_starter_message() {
+        let (_dir, db) = test_db().await;
+        let session = SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_1".to_string(),
+            title: "Demo".to_string(),
+            directory: "/tmp/demo".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "idle".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            topic_closed: false,
+            updated_at: 0,
+        };
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db.clone(),
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+
+        let conversation = notifier
+            .create_session_topic(1, &session, "Attached")
+            .await
+            .unwrap();
+        assert_eq!(conversation.thread_id, Some(501));
+        assert_eq!(transport.topics(), vec![(1, "Demo".to_string())]);
+        assert_eq!(
+            db.conversation_session(conversation).await.unwrap(),
+            Some("ses_1".to_string())
+        );
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].thread_id, Some(501));
+        assert!(
+            db.session_for_telegram_message(1, 1001)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn closes_bound_topics_only() {
+        let (_dir, db) = test_db().await;
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db,
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+
+        notifier
+            .close_topic(Conversation {
+                chat_id: 1,
+                thread_id: Some(7),
+            })
+            .await
+            .unwrap();
+        notifier
+            .close_topic(Conversation {
+                chat_id: 1,
+                thread_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(transport.closed_topics(), vec![(1, 7)]);
     }
 
     #[tokio::test]
@@ -939,6 +1332,7 @@ mod tests {
             last_notified_message_id: None,
             notification_pending: false,
             muted: false,
+            topic_closed: false,
             updated_at: 0,
         };
 
@@ -1001,6 +1395,7 @@ mod tests {
             last_notified_message_id: None,
             notification_pending: false,
             muted: false,
+            topic_closed: false,
             updated_at: 0,
         })
         .await
@@ -1084,5 +1479,6 @@ mod tests {
         let sends = transport.sends();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].text, "opencode is unreachable.");
+        assert_eq!(sends[0].thread_id, None);
     }
 }

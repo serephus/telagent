@@ -16,6 +16,7 @@ const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
 const SESSION_CONVERSATIONS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("session_conversations");
+const SESSION_HOMES: TableDefinition<&str, i64> = TableDefinition::new("session_homes");
 const TELEGRAM_MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("telegram_messages");
 const PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_requests");
 const PROCESSED: TableDefinition<i64, ()> = TableDefinition::new("processed_updates");
@@ -53,6 +54,8 @@ pub struct SessionRecord {
     #[serde(default)]
     pub notification_pending: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub topic_closed: bool,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -415,6 +418,34 @@ impl Db {
         .await
     }
 
+    pub async fn list_sessions_page(
+        &self,
+        instance_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<SessionRecord>> {
+        let instance_id = instance_id.to_string();
+        self.run(move |db| {
+            let read = db.begin_read()?;
+            let table = read.open_table(SESSIONS)?;
+            let prefix = format!("{instance_id}{SEPARATOR}");
+            let mut sessions = Vec::new();
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                if !key.value().starts_with(&prefix) {
+                    continue;
+                }
+                let session: SessionRecord = decode(value.value())?;
+                if session.state != "deleted" {
+                    sessions.push(session);
+                }
+            }
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            Ok(sessions.into_iter().skip(offset).take(limit).collect())
+        })
+        .await
+    }
+
     pub async fn stale_sessions(
         &self,
         instance_id: &str,
@@ -535,6 +566,7 @@ impl Db {
             {
                 let mut conversations = write.open_table(CONVERSATIONS)?;
                 let mut sessions = write.open_table(SESSION_CONVERSATIONS)?;
+                let mut homes = write.open_table(SESSION_HOMES)?;
                 if let Some(value) = conversations.get(conversation_key.as_str())? {
                     let previous = String::from_utf8(value.value().to_vec())
                         .context("conversation session is not valid UTF-8")?;
@@ -543,6 +575,7 @@ impl Db {
                 conversations.insert(conversation_key.as_str(), session_id.as_bytes())?;
                 let bytes = encode(&conversation)?;
                 sessions.insert(session_id.as_str(), bytes.as_slice())?;
+                homes.insert(session_id.as_str(), conversation.chat_id)?;
             }
             write.commit()?;
             Ok(())
@@ -562,6 +595,66 @@ impl Db {
                 )),
                 None => Ok(None),
             }
+        })
+        .await
+    }
+
+    pub async fn session_home(&self, session_id: &str) -> Result<Option<i64>> {
+        let session_id = session_id.to_string();
+        self.run(move |db| {
+            let read = db.begin_read()?;
+            let table = read.open_table(SESSION_HOMES)?;
+            Ok(table.get(session_id.as_str())?.map(|value| value.value()))
+        })
+        .await
+    }
+
+    pub async fn set_session_home(&self, session_id: &str, chat_id: i64) -> Result<()> {
+        let session_id = session_id.to_string();
+        self.run(move |db| {
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(SESSION_HOMES)?;
+                table.insert(session_id.as_str(), chat_id)?;
+            }
+            write.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_topic_closed(&self, session_id: &str, closed: bool) -> Result<()> {
+        let session_id = session_id.to_string();
+        self.run(move |db| update_session(db, &session_id, |session| session.topic_closed = closed))
+            .await
+    }
+
+    pub async fn remove_session_notifications(&self, session_id: &str) -> Result<()> {
+        let session_id = session_id.to_string();
+        self.run(move |db| {
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(NOTIFICATION_OUTBOX)?;
+                let keys = table
+                    .iter()?
+                    .filter_map(|entry| {
+                        entry
+                            .ok()
+                            .map(|(key, value)| (key.value().to_string(), value.value().to_vec()))
+                    })
+                    .filter(|(_, value)| {
+                        decode::<NotificationOutboxItem>(value)
+                            .map(|item| item.session_id == session_id)
+                            .unwrap_or(false)
+                    })
+                    .map(|(key, _)| key)
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    table.remove(key.as_str())?;
+                }
+            }
+            write.commit()?;
+            Ok(())
         })
         .await
     }
@@ -1225,6 +1318,7 @@ fn initialize(db: &Database) -> Result<()> {
         let _ = write.open_table(SESSIONS)?;
         let _ = write.open_table(CONVERSATIONS)?;
         let _ = write.open_table(SESSION_CONVERSATIONS)?;
+        let _ = write.open_table(SESSION_HOMES)?;
         let _ = write.open_table(TELEGRAM_MESSAGES)?;
         let _ = write.open_table(PENDING)?;
         let _ = write.open_table(PROCESSED)?;
@@ -1234,7 +1328,28 @@ fn initialize(db: &Database) -> Result<()> {
     }
     migrate_active_sessions(&write)?;
     migrate_pending_requests(&write)?;
+    migrate_session_homes(&write)?;
     write.commit()?;
+    Ok(())
+}
+
+fn migrate_session_homes(write: &redb::WriteTransaction) -> Result<()> {
+    let mut homes = Vec::new();
+    {
+        let sessions = write.open_table(SESSION_CONVERSATIONS)?;
+        for entry in sessions.iter()? {
+            let (key, value) = entry?;
+            let conversation: Conversation = decode(value.value())?;
+            homes.push((key.value().to_string(), conversation.chat_id));
+        }
+    }
+    if homes.is_empty() {
+        return Ok(());
+    }
+    let mut table = write.open_table(SESSION_HOMES)?;
+    for (session_id, chat_id) in homes {
+        table.insert(session_id.as_str(), chat_id)?;
+    }
     Ok(())
 }
 
@@ -1402,6 +1517,7 @@ mod tests {
             last_notified_message_id: None,
             notification_pending: false,
             muted: false,
+            topic_closed: false,
             updated_at: 0,
         }
     }
@@ -1475,6 +1591,92 @@ mod tests {
         db.clear_session_conversation("ses_2").await.unwrap();
         assert_eq!(db.conversation_session(conversation).await.unwrap(), None);
         assert_eq!(db.conversation_for_session("ses_2").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn conversation_binding_sets_the_session_home() {
+        let (_dir, db) = temp_db().await;
+        let conversation = Conversation {
+            chat_id: 1,
+            thread_id: Some(5),
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        assert_eq!(db.session_home("ses_1").await.unwrap(), Some(1));
+
+        let other_chat = Conversation {
+            chat_id: 2,
+            thread_id: Some(7),
+        };
+        db.set_conversation_session(other_chat, "ses_1")
+            .await
+            .unwrap();
+        assert_eq!(db.session_home("ses_1").await.unwrap(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn topic_closed_and_notification_cleanup() {
+        let (_dir, db) = temp_db().await;
+        db.upsert_session(&session("i", "ses_1")).await.unwrap();
+        db.set_topic_closed("ses_1", true).await.unwrap();
+        assert!(
+            db.get_session("i", "ses_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .topic_closed
+        );
+
+        for session_id in ["ses_1", "ses_2"] {
+            db.enqueue_notification(NewNotification {
+                chat_id: 1,
+                thread_id: Some(5),
+                session_id,
+                message_id: "msg_1",
+                kind: "completion",
+                text: "done",
+                markup: None,
+                payload: None,
+            })
+            .await
+            .unwrap();
+        }
+        db.remove_session_notifications("ses_1").await.unwrap();
+        let items = db.list_notifications(10).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].session_id, "ses_2");
+    }
+
+    #[tokio::test]
+    async fn list_sessions_page_orders_and_skips_deleted() {
+        let (_dir, db) = temp_db().await;
+        db.run(|db| {
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(SESSIONS)?;
+                for (index, session_id) in ["ses_1", "ses_2", "ses_3"].iter().enumerate() {
+                    let mut record = session("i", session_id);
+                    record.updated_at = index as i64;
+                    let key = session_key("i", session_id);
+                    let bytes = encode(&record)?;
+                    table.insert(key.as_str(), bytes.as_slice())?;
+                }
+            }
+            write.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db.update_state("ses_2", "deleted").await.unwrap();
+
+        let page = db.list_sessions_page("i", 0, 2).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].session_id, "ses_3");
+        assert_eq!(page[1].session_id, "ses_1");
+
+        let next = db.list_sessions_page("i", 2, 2).await.unwrap();
+        assert!(next.is_empty());
     }
 
     #[tokio::test]

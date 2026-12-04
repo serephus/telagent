@@ -86,6 +86,19 @@ impl AppState {
 
     pub async fn sync_session(&self, info: &SessionInfo, state: &str) -> Result<SessionRecord> {
         let existing = self.db.get_session(&self.instance_id, &info.id).await?;
+        let reported_activity = if info.time.updated > 0 {
+            info.time.updated
+        } else {
+            info.time.created
+        };
+        let last_active_at = if reported_activity > 0 {
+            reported_activity
+        } else {
+            existing
+                .as_ref()
+                .map(|session| session.last_active_at)
+                .unwrap_or(0)
+        };
 
         let record = SessionRecord {
             instance_id: self.instance_id.clone(),
@@ -134,6 +147,7 @@ impl AppState {
                 .unwrap_or(false),
             muted: existing.as_ref().map(|s| s.muted).unwrap_or(false),
             topic_closed: existing.as_ref().map(|s| s.topic_closed).unwrap_or(false),
+            last_active_at,
             updated_at: existing.as_ref().map(|s| s.updated_at).unwrap_or(0),
         };
 
@@ -158,6 +172,7 @@ impl AppState {
             notification_pending: false,
             muted: false,
             topic_closed: false,
+            last_active_at: 0,
             updated_at: 0,
         };
         self.db.upsert_session(&session).await?;

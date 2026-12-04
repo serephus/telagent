@@ -13,6 +13,16 @@ pub struct SessionInfo {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub model: Option<SessionModel>,
+    #[serde(default)]
+    pub time: SessionTime,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct SessionTime {
+    #[serde(default)]
+    pub created: i64,
+    #[serde(default)]
+    pub updated: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

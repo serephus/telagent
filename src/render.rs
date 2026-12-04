@@ -733,6 +733,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: false,
+            last_active_at: 0,
             updated_at: 0,
         };
         let context = SessionContext {
@@ -778,6 +779,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: false,
+            last_active_at: 0,
             updated_at: 0,
         }
     }

@@ -1045,6 +1045,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: false,
+            last_active_at: 0,
             updated_at: 0,
         };
         assert_eq!(topic_name(&session), "Demo session");
@@ -1189,6 +1190,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: true,
+            last_active_at: 0,
             updated_at: 0,
         })
         .await
@@ -1216,6 +1218,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: true,
+            last_active_at: 0,
             updated_at: 0,
         };
         notifier
@@ -1241,6 +1244,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: false,
+            last_active_at: 0,
             updated_at: 0,
         };
         let transport = Arc::new(FakeTransport::new(false));
@@ -1333,6 +1337,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: false,
+            last_active_at: 0,
             updated_at: 0,
         };
 
@@ -1396,6 +1401,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: false,
+            last_active_at: 0,
             updated_at: 0,
         })
         .await

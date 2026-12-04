@@ -89,9 +89,9 @@ hold any number of sessions. `/new` there creates an unbound session. Sessions
 started outside Telegram also belong here: their notifications go to General of
 every bound chat until you move them into a topic with `/topic`.
 
-There is no active session and no `/use`. Commands with a session target resolve
-from the topic-bound session, an explicit ID, and the replied-to session. They
-error instead of guessing if the target is missing or ambiguous.
+Commands with a session target resolve from the topic-bound session, an explicit
+ID, and the replied-to session. They error instead of guessing if the target is
+missing or ambiguous.
 
 ```text
 /bind CODE       /unbind          /new [DIR] [PROMPT]

@@ -1,5 +1,9 @@
+use std::io::Write;
+
 use anyhow::{Context, Result, bail};
+use flate2::{Compression, write::GzEncoder};
 use reqwest::Client;
+use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 
 use crate::config::PasteConfig;
@@ -62,15 +66,27 @@ impl PasteClient {
             private: bool,
         }
 
+        let body = Body {
+            content: text,
+            title,
+            publish_at: publish_at.filter(|value| !value.trim().is_empty()),
+            private: true,
+        };
+        let json = serde_json::to_vec(&body).context("failed to encode cocoon paste request")?;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&json)
+            .context("failed to gzip cocoon paste request")?;
+        let compressed = encoder
+            .finish()
+            .context("failed to gzip cocoon paste request")?;
+
         let response = self
             .client
             .post(format!("{}/api/paste", url.trim_end_matches('/')))
-            .json(&Body {
-                content: text,
-                title,
-                publish_at: publish_at.filter(|value| !value.trim().is_empty()),
-                private: true,
-            })
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, "gzip")
+            .body(compressed)
             .send()
             .await?
             .error_for_status()
@@ -94,30 +110,42 @@ struct PasteResponse {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::sync::{Arc, Mutex};
 
-    use axum::{Json, Router, extract::State, routing::post};
+    use axum::{Json, Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
     use serde_json::{Value, json};
 
     use super::*;
 
     #[tokio::test]
-    async fn uploads_content_title_and_reveal_time() {
+    async fn uploads_gzipped_content_title_and_reveal_time() {
         let captured = Arc::new(Mutex::new(None));
         let state = captured.clone();
-        let router =
-            Router::new()
-                .route(
-                    "/api/paste",
-                    post(
-                        |State(captured): State<Arc<Mutex<Option<Value>>>>,
-                         Json(body): Json<Value>| async move {
-                            *captured.lock().unwrap() = Some(body);
-                            Json(json!({"url": "https://paste.example.com/p/abc123"}))
-                        },
-                    ),
-                )
-                .with_state(state);
+        let router = Router::new()
+            .route(
+                "/api/paste",
+                post(
+                    |State(captured): State<Arc<Mutex<Option<Value>>>>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        assert_eq!(
+                            headers
+                                .get(CONTENT_ENCODING)
+                                .and_then(|value| value.to_str().ok()),
+                            Some("gzip")
+                        );
+                        let mut decoder = flate2::read::GzDecoder::new(body.as_ref());
+                        let mut json = String::new();
+                        decoder.read_to_string(&mut json).unwrap();
+                        assert!(body.len() < json.len());
+                        let body: Value = serde_json::from_str(&json).unwrap();
+                        *captured.lock().unwrap() = Some(body);
+                        Json(json!({"url": "https://paste.example.com/p/abc123"}))
+                    },
+                ),
+            )
+            .with_state(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -131,14 +159,15 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        let history = "history line\n".repeat(500);
         let url = client
-            .upload("history", "Session title", Some("2030-01-01T00:00:00Z"))
+            .upload(&history, "Session title", Some("2030-01-01T00:00:00Z"))
             .await
             .unwrap();
 
         assert_eq!(url, "https://paste.example.com/p/abc123");
         let body = captured.lock().unwrap().clone().unwrap();
-        assert_eq!(body["content"], "history");
+        assert_eq!(body["content"].as_str(), Some(history.as_str()));
         assert_eq!(body["title"], "Session title");
         assert_eq!(body["publish_at"], "2030-01-01T00:00:00Z");
         assert_eq!(body["private"], true);

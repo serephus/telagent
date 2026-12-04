@@ -180,18 +180,8 @@ impl Notifier {
                     let _ = self.db.remove_notification(&item.key).await;
                     continue;
                 }
-                let expected = match self.db.conversation_for_session(&item.session_id).await? {
-                    Some(conversation) => Some(conversation),
-                    None => self
-                        .db
-                        .session_home(&item.session_id)
-                        .await?
-                        .map(|chat_id| Conversation {
-                            chat_id,
-                            thread_id: None,
-                        }),
-                };
-                if expected != Some(conversation) {
+                let expected = self.notification_targets(&item.session_id).await?;
+                if !expected.contains(&conversation) {
                     let _ = self.db.remove_notification(&item.key).await;
                     continue;
                 }
@@ -532,6 +522,36 @@ impl Notifier {
         Ok(())
     }
 
+    async fn notification_targets(&self, session_id: &str) -> Result<Vec<Conversation>> {
+        if session_id.is_empty() {
+            return self.bound_conversations().await;
+        }
+        if let Some(conversation) = self.db.conversation_for_session(session_id).await? {
+            return Ok(vec![conversation]);
+        }
+        if let Some(chat_id) = self.db.session_home(session_id).await? {
+            return Ok(vec![Conversation {
+                chat_id,
+                thread_id: None,
+            }]);
+        }
+        // Sessions without a topic or home belong to General.
+        self.bound_conversations().await
+    }
+
+    async fn bound_conversations(&self) -> Result<Vec<Conversation>> {
+        Ok(self
+            .db
+            .bound_chats(&self.instance_id)
+            .await?
+            .into_iter()
+            .map(|chat_id| Conversation {
+                chat_id,
+                thread_id: None,
+            })
+            .collect())
+    }
+
     async fn notify_chats(
         &self,
         session_id: &str,
@@ -542,39 +562,14 @@ impl Notifier {
         payload: Option<String>,
     ) -> Result<Vec<(i64, i32)>> {
         let mut sent = Vec::new();
-        let mut conversations = if session_id.is_empty() {
-            self.db
-                .bound_chats(&self.instance_id)
-                .await?
-                .into_iter()
-                .map(|chat_id| Conversation {
-                    chat_id,
-                    thread_id: None,
-                })
-                .collect::<Vec<_>>()
-        } else {
+        if !session_id.is_empty() {
             let session = self.db.get_session(&self.instance_id, session_id).await?;
             if session.as_ref().is_some_and(|session| session.topic_closed) {
                 tracing::debug!(session_id, "session topic is closed; notification dropped");
                 return Ok(sent);
             }
-            match self.db.conversation_for_session(session_id).await? {
-                Some(conversation) => vec![conversation],
-                None => match self.db.session_home(session_id).await? {
-                    Some(chat_id) => vec![Conversation {
-                        chat_id,
-                        thread_id: None,
-                    }],
-                    None => {
-                        tracing::debug!(
-                            session_id,
-                            "session has no conversation or home chat; notification dropped"
-                        );
-                        return Ok(sent);
-                    }
-                },
-            }
-        };
+        }
+        let mut conversations = self.notification_targets(session_id).await?;
         if conversations.is_empty() {
             tracing::debug!(
                 session_id,
@@ -1362,7 +1357,48 @@ mod tests {
             .notify_completion(&unbound, "msg_b", Some("done"), None)
             .await
             .unwrap();
-        assert_eq!(transport.sends().len(), 1);
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 3);
+        assert!(sends[1..].iter().all(|send| send.thread_id.is_none()));
+        let mut chats = sends[1..]
+            .iter()
+            .map(|send| send.chat_id)
+            .collect::<Vec<_>>();
+        chats.sort_unstable();
+        assert_eq!(chats, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn retries_unbound_notifications_to_general() {
+        let (_dir, db) = test_db().await;
+        let (key, _) = db
+            .enqueue_notification(NewNotification {
+                chat_id: 1,
+                thread_id: None,
+                session_id: "ses_unbound",
+                message_id: "msg_1",
+                kind: "completion",
+                text: "done",
+                markup: None,
+                payload: None,
+            })
+            .await
+            .unwrap();
+        db.force_notification_due(&key).await.unwrap();
+
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db.clone(),
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+        notifier.retry_notifications(10).await.unwrap();
+
+        assert!(db.list_notifications(10).await.unwrap().is_empty());
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].chat_id, 1);
+        assert_eq!(sends[0].thread_id, None);
     }
 
     #[tokio::test]

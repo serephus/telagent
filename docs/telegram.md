@@ -11,10 +11,10 @@ session. Sessions started outside Telegram also belong here: their notifications
 go to General of every bound chat until you move them into a topic with
 `/topic`.
 
-There is no active session and no `/use`. Commands with a session target resolve
-from the topic-bound session, an explicit ID, and the replied-to session. If
-exactly one session is named, it is used. If none is named, or if they name
-different sessions, the command errors instead of guessing.
+Commands with a session target resolve from the topic-bound session, an explicit
+ID, and the replied-to session. If exactly one session is named, it is used. If
+none is named, or if they name different sessions, the command errors instead of
+guessing.
 
 `/bind` and `/unbind` apply to the whole chat; topics inherit the chat's binding.
 The bot needs administrator rights with **Manage Topics** to create topics.

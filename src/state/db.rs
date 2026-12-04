@@ -57,6 +57,8 @@ pub struct SessionRecord {
     #[serde(default)]
     pub topic_closed: bool,
     #[serde(default)]
+    pub last_active_at: i64,
+    #[serde(default)]
     pub updated_at: i64,
 }
 
@@ -411,7 +413,11 @@ impl Db {
                     sessions.push(decode::<SessionRecord>(value.value())?);
                 }
             }
-            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            sessions.sort_by(|left, right| {
+                session_activity_at(right)
+                    .cmp(&session_activity_at(left))
+                    .then_with(|| right.updated_at.cmp(&left.updated_at))
+            });
             sessions.truncate(limit);
             Ok(sessions)
         })
@@ -440,7 +446,11 @@ impl Db {
                     sessions.push(session);
                 }
             }
-            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+            sessions.sort_by(|left, right| {
+                session_activity_at(right)
+                    .cmp(&session_activity_at(left))
+                    .then_with(|| right.updated_at.cmp(&left.updated_at))
+            });
             Ok(sessions.into_iter().skip(offset).take(limit).collect())
         })
         .await
@@ -1523,6 +1533,14 @@ where
     Ok(())
 }
 
+fn session_activity_at(session: &SessionRecord) -> i64 {
+    if session.last_active_at > 0 {
+        session.last_active_at
+    } else {
+        session.updated_at
+    }
+}
+
 fn binding_key(instance_id: &str, chat_id: i64) -> String {
     format!("{instance_id}{SEPARATOR}{chat_id}")
 }
@@ -1588,6 +1606,7 @@ mod tests {
             notification_pending: false,
             muted: false,
             topic_closed: false,
+            last_active_at: 0,
             updated_at: 0,
         }
     }
@@ -1777,6 +1796,36 @@ mod tests {
 
         let next = db.list_sessions_page("i", 2, 2).await.unwrap();
         assert!(next.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_sessions_page_orders_by_last_activity() {
+        let (_dir, db) = temp_db().await;
+        db.run(|db| {
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(SESSIONS)?;
+                for (index, session_id) in ["ses_1", "ses_2", "ses_3"].iter().enumerate() {
+                    let mut record = session("i", session_id);
+                    record.updated_at = 100 - index as i64;
+                    record.last_active_at = index as i64 + 1;
+                    let key = session_key("i", session_id);
+                    let bytes = encode(&record)?;
+                    table.insert(key.as_str(), bytes.as_slice())?;
+                }
+            }
+            write.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let page = db.list_sessions_page("i", 0, 3).await.unwrap();
+        let ids = page
+            .into_iter()
+            .map(|session| session.session_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["ses_3", "ses_2", "ses_1"]);
     }
 
     #[tokio::test]

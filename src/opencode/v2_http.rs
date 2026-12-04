@@ -16,6 +16,7 @@ use crate::{
             CacheTokens, MessageInfo, MessageTime, MessageTokens, MessageWithParts, ModelInfo,
             ModelRef, Part, PermissionReply, PermissionRequest, QuestionInfo, QuestionOption,
             QuestionRequest, RawEvent, SessionContext, SessionInfo, SessionModel, SessionStatus,
+            SessionTime,
         },
     },
 };
@@ -659,6 +660,8 @@ struct V2Session {
     location: Option<V2Location>,
     #[serde(default)]
     model: Option<V2Model>,
+    #[serde(default)]
+    time: SessionTime,
 }
 
 #[derive(Debug, Deserialize)]
@@ -689,6 +692,7 @@ fn session_info_from_v2_session(session: V2Session) -> SessionInfo {
                 id: model.id,
                 provider_id: model.provider_id,
             }),
+        time: session.time,
     }
 }
 
@@ -1008,7 +1012,24 @@ fn session_info_from_v2(data: &Value) -> Option<SessionInfo> {
             .and_then(Value::as_str)
             .map(str::to_string),
         model: info.get("model").and_then(session_model_from_v2),
+        time: session_time_from_v2(info.get("time")),
     })
+}
+
+fn session_time_from_v2(time: Option<&Value>) -> SessionTime {
+    let Some(time) = time else {
+        return SessionTime::default();
+    };
+    SessionTime {
+        created: time
+            .get("created")
+            .and_then(number_to_i64)
+            .unwrap_or_default(),
+        updated: time
+            .get("updated")
+            .and_then(number_to_i64)
+            .unwrap_or_default(),
+    }
 }
 
 fn session_model_from_v2(model: &Value) -> Option<SessionModel> {
@@ -1384,7 +1405,8 @@ mod tests {
                     "title": "Test session",
                     "directory": "/tmp/project",
                     "projectID": "global",
-                    "model": {"id": "gpt-5", "providerID": "openai"}
+                    "model": {"id": "gpt-5", "providerID": "openai"},
+                    "time": {"created": 10, "updated": 20}
                 }
             }),
         };
@@ -1394,6 +1416,8 @@ mod tests {
                 assert_eq!(session.title, "Test session");
                 assert_eq!(session.directory, "/tmp/project");
                 assert_eq!(session.model.unwrap().id, "gpt-5");
+                assert_eq!(session.time.created, 10);
+                assert_eq!(session.time.updated, 20);
             }
             other => panic!("unexpected event: {other:?}"),
         }

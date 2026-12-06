@@ -5,6 +5,7 @@ A Telegram bridge for a local [opencode](https://opencode.ai) server.
 - bind a Telegram chat to an opencode instance
 - give each forum topic its own session
 - get notified when sessions finish, fail, or need input
+- see every assistant step as it is produced, not just the final message
 - reply to notifications to send feedback
 - approve permissions and answer questions from Telegram
 

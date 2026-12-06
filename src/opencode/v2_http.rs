@@ -904,6 +904,27 @@ pub fn normalize_v2_event(raw: RawEvent) -> AgentEvent {
                 status: SessionStatus::Idle,
             })
             .unwrap_or(AgentEvent::Other(raw.event_type)),
+        "session.text.ended" => {
+            let session_id = data.get("sessionID").and_then(Value::as_str);
+            let message_id = data.get("assistantMessageID").and_then(Value::as_str);
+            let text = data.get("text").and_then(Value::as_str);
+            match (session_id, message_id, text) {
+                (Some(session_id), Some(message_id), Some(text)) => {
+                    let part_id = data
+                        .get("ordinal")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .to_string();
+                    AgentEvent::AssistantText {
+                        session_id: session_id.to_string(),
+                        message_id: message_id.to_string(),
+                        part_id,
+                        text: text.to_string(),
+                    }
+                }
+                _ => AgentEvent::Other(raw.event_type),
+            }
+        }
         "session.error" | "session.execution.failed" => {
             let session_id = data.get("sessionID").and_then(Value::as_str);
             let message = data
@@ -1342,6 +1363,33 @@ mod tests {
             } => {
                 assert_eq!(session_id.as_deref(), Some("ses_1"));
                 assert_eq!(request_id, "frm_1");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalizes_v2_assistant_text_end() {
+        let raw = RawEvent {
+            event_type: "session.text.ended".to_string(),
+            properties: json!({
+                "sessionID": "ses_1",
+                "assistantMessageID": "msg_1",
+                "ordinal": 2,
+                "text": "checking the build"
+            }),
+        };
+        match normalize_v2_event(raw) {
+            AgentEvent::AssistantText {
+                session_id,
+                message_id,
+                part_id,
+                text,
+            } => {
+                assert_eq!(session_id, "ses_1");
+                assert_eq!(message_id, "msg_1");
+                assert_eq!(part_id, "2");
+                assert_eq!(text, "checking the build");
             }
             other => panic!("unexpected event: {other:?}"),
         }

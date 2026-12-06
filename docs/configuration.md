@@ -20,6 +20,7 @@ You can also export `TELEGRAM_PROXY` in the service environment.
 ```toml
 [notify]
 include_last_message = true
+forward_steps = true
 max_telegram_chars = 3900
 child_sessions = false
 
@@ -29,6 +30,13 @@ url = "https://cocoon.sereph.us"
 threshold_chars = 12000
 max_bytes = 4194304
 ```
+
+With `forward_steps = true` (the default), every assistant text block is sent
+as its step finishes, not only the final assistant message. Earlier steps often
+contain useful analysis before a tool call. Because the final step is forwarded
+too, the completion notification omits the last message to avoid repeating it
+and becomes a short "Session finished" card. Set `forward_steps = false` to
+return to forwarding only the final message.
 
 Full messages are sent when they fit. Longer messages are split into numbered
 Telegram chunks. If paste upload is enabled and a message exceeds

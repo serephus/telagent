@@ -460,8 +460,18 @@ async fn handle_event(state: &AppState, event: AgentEvent) -> Result<()> {
                 .db
                 .set_notification_pending(&session_id, false)
                 .await?;
+            state.clear_forwarded(&session_id);
         }
         AgentEvent::SessionStatus { session_id, status } => {
+            let previous = state
+                .db
+                .get_session(&state.instance_id, &session_id)
+                .await?
+                .map(|session| session.state)
+                .unwrap_or_else(|| "idle".to_string());
+            if status == SessionStatus::Busy && !matches!(previous.as_str(), "busy" | "retry") {
+                state.clear_forwarded(&session_id);
+            }
             let info = SessionInfo {
                 id: session_id.clone(),
                 ..Default::default()
@@ -523,10 +533,49 @@ async fn handle_event(state: &AppState, event: AgentEvent) -> Result<()> {
                 tracing::warn!(%error, request_id, "failed to remove replied question request");
             }
         }
+        AgentEvent::AssistantText {
+            session_id,
+            message_id,
+            part_id,
+            text,
+        } => {
+            forward_assistant_text(state, &session_id, &message_id, &part_id, &text).await?;
+        }
         AgentEvent::Other(kind) => {
             tracing::trace!(kind, "ignoring opencode event");
         }
     }
+    Ok(())
+}
+
+async fn forward_assistant_text(
+    state: &AppState,
+    session_id: &str,
+    message_id: &str,
+    part_id: &str,
+    text: &str,
+) -> Result<()> {
+    if !state.config.notify.forward_steps || text.trim().is_empty() {
+        return Ok(());
+    }
+    if !state.mark_forwarded_part(session_id, message_id, part_id) {
+        return Ok(());
+    }
+    let session = state.get_or_placeholder_session(session_id).await?;
+    if session.state == "deleted" {
+        return Ok(());
+    }
+    if session.muted || (session.parent_id.is_some() && !state.config.notify.child_sessions) {
+        return Ok(());
+    }
+
+    state
+        .notifier
+        .notify_step(&session, message_id, part_id, text)
+        .await?;
+    // The notification is durable once queued, so suppress the duplicate final
+    // body even when Telegram is temporarily unreachable.
+    state.note_forwarded_message(session_id, message_id);
     Ok(())
 }
 
@@ -582,11 +631,14 @@ async fn notify_completion(state: &AppState, session_id: &str) -> Result<()> {
         .await?;
     session.last_assistant_message_id = Some(message_id.clone());
 
-    let body = if state.config.notify.include_last_message {
-        Some(text.as_str())
-    } else {
-        None
-    };
+    let last_forwarded = state.last_forwarded_message(session_id);
+    let body = completion_body(
+        state.config.notify.include_last_message,
+        state.config.notify.forward_steps,
+        last_forwarded.as_deref(),
+        &message_id,
+        &text,
+    );
     let context = match state
         .backend
         .session_context(session_id, &session.directory)
@@ -612,4 +664,37 @@ async fn notify_completion(state: &AppState, session_id: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn completion_body<'a>(
+    include_last_message: bool,
+    forward_steps: bool,
+    last_forwarded: Option<&str>,
+    message_id: &str,
+    text: &'a str,
+) -> Option<&'a str> {
+    let already_forwarded = forward_steps && last_forwarded == Some(message_id);
+    (include_last_message && !already_forwarded).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completion_body;
+
+    #[test]
+    fn completion_body_skips_forwarded_last_message() {
+        assert_eq!(
+            completion_body(true, true, Some("msg_1"), "msg_1", "answer"),
+            None
+        );
+        assert_eq!(
+            completion_body(true, true, Some("msg_0"), "msg_1", "answer"),
+            Some("answer")
+        );
+        assert_eq!(
+            completion_body(true, false, Some("msg_1"), "msg_1", "answer"),
+            Some("answer")
+        );
+        assert_eq!(completion_body(false, true, None, "msg_1", "answer"), None);
+    }
 }

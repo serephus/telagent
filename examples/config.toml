@@ -33,6 +33,10 @@ permissions = true
 questions = true
 child_sessions = false
 include_last_message = true
+# Forward every assistant text block (not just the final message) as the step
+# finishes. The completion notification then omits the last message to avoid
+# repeating it.
+forward_steps = true
 max_telegram_chars = 3900
 
 [paste]

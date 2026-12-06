@@ -573,6 +573,7 @@ fn notification_kind_label(kind: &str) -> &str {
         "permission" => "Permission requested",
         "question" => "Question",
         "created" => "Session started",
+        "step" => "Assistant step",
         _ => kind,
     }
 }

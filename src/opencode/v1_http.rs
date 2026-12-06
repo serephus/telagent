@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -26,6 +29,7 @@ pub struct V1Http {
     username: String,
     password: Option<String>,
     events_path: String,
+    message_roles: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl V1Http {
@@ -48,6 +52,7 @@ impl V1Http {
             username: config.username.clone(),
             password,
             events_path: config.events_path.clone(),
+            message_roles: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -486,7 +491,11 @@ impl OpenCodeBackend for V1Http {
     }
 
     fn normalize_event(&self, raw: RawEvent) -> crate::opencode::backend::AgentEvent {
-        crate::opencode::backend::normalize_v1_event(raw)
+        let mut roles = self
+            .message_roles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::opencode::backend::normalize_v1_event_with_roles(raw, &mut roles)
     }
 }
 

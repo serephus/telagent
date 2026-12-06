@@ -87,6 +87,7 @@ homeManager = { pkgs, osConfig, ... }: {
       permissions = true;
       questions = true;
       includeLastMessage = true;
+      forwardSteps = true;
       childSessions = false;
     };
 

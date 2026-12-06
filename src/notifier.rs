@@ -514,6 +514,19 @@ impl Notifier {
         .await
     }
 
+    pub async fn notify_step(
+        &self,
+        session: &SessionRecord,
+        message_id: &str,
+        part_id: &str,
+        text: &str,
+    ) -> Result<Vec<(i64, i32)>> {
+        let text = self.prepare_text(text, "step", session, None).await;
+        let dedupe_id = format!("{message_id}:{part_id}");
+        self.notify_chats(&session.session_id, &dedupe_id, "step", &text, None, None)
+            .await
+    }
+
     pub async fn notify_system(&self, text: &str) -> Result<()> {
         self.db.remove_notifications_by_kind("system").await?;
         let dedupe_id = unique_notification_id("system");
@@ -1221,6 +1234,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(transport.sends().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forwards_step_text_and_links_it_to_the_session() {
+        let (_dir, db) = test_db().await;
+        let conversation = Conversation {
+            chat_id: 1,
+            thread_id: None,
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        let session = SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_1".to_string(),
+            title: "Demo".to_string(),
+            directory: "/tmp".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "busy".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            topic_closed: false,
+            last_active_at: 0,
+            updated_at: 0,
+        };
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db.clone(),
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+
+        let sent = notifier
+            .notify_step(&session, "msg_1", "0", "checking the build")
+            .await
+            .unwrap();
+        assert_eq!(sent.len(), 1);
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].text, "checking the build");
+        let (chat_id, message_id) = sent[0];
+        assert_eq!(
+            db.session_for_telegram_message(chat_id, message_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ses_1")
+        );
     }
 
     #[tokio::test]

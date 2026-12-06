@@ -124,7 +124,15 @@ Completion notifications include the model and context usage when opencode
 reports it. They also include a `Mute` button that suppresses completion
 notifications for that session.
 
-Completion, error, permission, and question notifications are written to a
+Every assistant text block is forwarded as its step finishes, so intermediate
+analysis and progress messages are visible without exporting the session. In
+that mode the completion notification is a short "Session finished" card
+instead of repeating the last message. Set `notify.forward_steps = false` to
+forward only the final message. V2 uses `session.text.ended`; V1 uses completed
+assistant text parts from `message.part.updated`. Forwarded step messages are
+linked to the session, so replying to one sends feedback.
+
+Completion, error, permission, question, and step notifications are written to a
 durable per-conversation outbox before they are sent. If Telegram or the proxy is
 unavailable, delivery is retried with exponential backoff instead of being
 dropped. Permission and question requests become answerable only after their

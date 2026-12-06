@@ -51,6 +51,7 @@ let
       questions = cfg.notify.questions;
       child_sessions = cfg.notify.childSessions;
       include_last_message = cfg.notify.includeLastMessage;
+      forward_steps = cfg.notify.forwardSteps;
       max_telegram_chars = cfg.notify.maxTelegramChars;
     };
 
@@ -232,6 +233,12 @@ in
       includeLastMessage = lib.mkOption {
         type = lib.types.bool;
         default = true;
+      };
+
+      forwardSteps = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Forward every assistant text block as its step finishes, not just the final message.";
       };
 
       maxTelegramChars = lib.mkOption {

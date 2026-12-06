@@ -55,6 +55,7 @@ pub struct NotifyConfig {
     pub questions: bool,
     pub child_sessions: bool,
     pub include_last_message: bool,
+    pub forward_steps: bool,
     pub max_telegram_chars: usize,
 }
 
@@ -111,6 +112,7 @@ impl Default for NotifyConfig {
             questions: true,
             child_sessions: false,
             include_last_message: true,
+            forward_steps: true,
             max_telegram_chars: 3900,
         }
     }
@@ -229,6 +231,7 @@ mod tests {
         assert_eq!(config.opencode.event_idle_timeout_secs, 120);
         assert_eq!(config.security.callback_ttl_secs, 3600);
         assert_eq!(config.notify.max_telegram_chars, 3900);
+        assert!(config.notify.forward_steps);
         assert_eq!(config.paste.max_bytes, 4 * 1024 * 1024);
         assert!(config.security.require_bind);
     }

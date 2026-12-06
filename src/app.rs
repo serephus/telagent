@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Result;
 
@@ -11,6 +14,14 @@ use crate::{
     state::{Db, SessionRecord},
 };
 
+#[derive(Default)]
+struct ForwardedText {
+    parts: HashSet<String>,
+    last: HashMap<String, String>,
+}
+
+const FORWARDED_KEY_SEPARATOR: char = '\u{1f}';
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -20,6 +31,7 @@ pub struct AppState {
     pub notifier: Notifier,
     pub paste: PasteClient,
     pub runtime: Arc<RuntimeStatus>,
+    forwarded: Arc<Mutex<ForwardedText>>,
 }
 
 impl AppState {
@@ -40,7 +52,48 @@ impl AppState {
             notifier,
             paste,
             runtime,
+            forwarded: Arc::new(Mutex::new(ForwardedText::default())),
         }
+    }
+
+    /// Returns true exactly once per session/message/part, so duplicate events
+    /// do not forward the same text twice.
+    pub fn mark_forwarded_part(&self, session_id: &str, message_id: &str, part_id: &str) -> bool {
+        let key = format!(
+            "{session_id}{FORWARDED_KEY_SEPARATOR}{message_id}{FORWARDED_KEY_SEPARATOR}{part_id}"
+        );
+        self.forwarded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .parts
+            .insert(key)
+    }
+
+    pub fn note_forwarded_message(&self, session_id: &str, message_id: &str) {
+        self.forwarded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last
+            .insert(session_id.to_string(), message_id.to_string());
+    }
+
+    pub fn last_forwarded_message(&self, session_id: &str) -> Option<String> {
+        self.forwarded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last
+            .get(session_id)
+            .cloned()
+    }
+
+    pub fn clear_forwarded(&self, session_id: &str) {
+        let prefix = format!("{session_id}{FORWARDED_KEY_SEPARATOR}");
+        let mut forwarded = self
+            .forwarded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        forwarded.last.remove(session_id);
+        forwarded.parts.retain(|key| !key.starts_with(&prefix));
     }
 
     pub fn is_allowed_user(&self, user_id: u64) -> bool {

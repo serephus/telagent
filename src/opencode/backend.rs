@@ -125,6 +125,12 @@ pub enum AgentEvent {
         session_id: Option<String>,
         request_id: String,
     },
+    AssistantText {
+        session_id: String,
+        message_id: String,
+        part_id: String,
+        text: String,
+    },
     Other(String),
 }
 
@@ -141,12 +147,18 @@ impl AgentEvent {
             Self::PermissionReplied { .. } => "permission.replied",
             Self::QuestionAsked(_) => "question.asked",
             Self::QuestionReplied { .. } => "question.replied",
+            Self::AssistantText { .. } => "assistant.text",
             Self::Other(kind) => kind,
         }
     }
 }
 
-pub fn normalize_v1_event(raw: RawEvent) -> AgentEvent {
+/// V1 emits text parts for both user and assistant messages. The backend keeps
+/// a message-id-to-role map so only assistant text is forwarded.
+pub fn normalize_v1_event_with_roles(
+    raw: RawEvent,
+    roles: &mut HashMap<String, String>,
+) -> AgentEvent {
     let props = &raw.properties;
     match raw.event_type.as_str() {
         "session.created" | "session.updated" => {
@@ -228,8 +240,69 @@ pub fn normalize_v1_event(raw: RawEvent) -> AgentEvent {
                 request_id,
             }
         }
+        "message.updated" => {
+            if let Some(info) = props.get("info") {
+                let id = info.get("id").and_then(|v| v.as_str());
+                let role = info.get("role").and_then(|v| v.as_str());
+                if let (Some(id), Some(role)) = (id, role) {
+                    roles.insert(id.to_string(), role.to_string());
+                }
+            }
+            AgentEvent::Other(raw.event_type)
+        }
+        "message.part.updated" => {
+            assistant_text_from_v1(props, roles).unwrap_or(AgentEvent::Other(raw.event_type))
+        }
         other => AgentEvent::Other(other.to_string()),
     }
+}
+
+fn assistant_text_from_v1(
+    props: &serde_json::Value,
+    roles: &HashMap<String, String>,
+) -> Option<AgentEvent> {
+    let part = props.get("part")?;
+    if part.get("type").and_then(|v| v.as_str())? != "text" {
+        return None;
+    }
+    if part
+        .get("synthetic")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || part
+            .get("ignored")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    let completed = part.get("time").and_then(|time| time.get("end")).is_some();
+    if !completed {
+        return None;
+    }
+    let session_id = part
+        .get("sessionID")
+        .and_then(|v| v.as_str())
+        .or_else(|| props.get("sessionID").and_then(|v| v.as_str()))?;
+    let message_id = part.get("messageID").and_then(|v| v.as_str())?;
+    if roles.get(message_id).map(String::as_str) != Some("assistant") {
+        return None;
+    }
+    let part_id = part
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("text")
+        .to_string();
+    let text = part.get("text").and_then(|v| v.as_str())?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(AgentEvent::AssistantText {
+        session_id: session_id.to_string(),
+        message_id: message_id.to_string(),
+        part_id,
+        text: text.to_string(),
+    })
 }
 
 fn error_message(value: &serde_json::Value) -> String {
@@ -256,17 +329,21 @@ mod tests {
 
     #[test]
     fn normalizes_idle_event() {
-        let event = normalize_v1_event(raw(
-            r#"{"type":"session.idle","properties":{"sessionID":"ses_1"}}"#,
-        ));
+        let event = normalize_v1_event_with_roles(
+            raw(r#"{"type":"session.idle","properties":{"sessionID":"ses_1"}}"#),
+            &mut HashMap::new(),
+        );
         assert!(matches!(event, AgentEvent::SessionIdle(id) if id == "ses_1"));
     }
 
     #[test]
     fn normalizes_status_event() {
-        let event = normalize_v1_event(raw(
-            r#"{"type":"session.status","properties":{"sessionID":"ses_1","status":{"type":"busy"}}}"#,
-        ));
+        let event = normalize_v1_event_with_roles(
+            raw(
+                r#"{"type":"session.status","properties":{"sessionID":"ses_1","status":{"type":"busy"}}}"#,
+            ),
+            &mut HashMap::new(),
+        );
         match event {
             AgentEvent::SessionStatus { session_id, status } => {
                 assert_eq!(session_id, "ses_1");
@@ -274,5 +351,69 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn forwards_completed_assistant_text() {
+        let mut roles = HashMap::new();
+        normalize_v1_event_with_roles(
+            raw(
+                r#"{"type":"message.updated","properties":{"info":{"id":"msg_1","role":"assistant"}}}"#,
+            ),
+            &mut roles,
+        );
+        let event = normalize_v1_event_with_roles(
+            raw(
+                r#"{"type":"message.part.updated","properties":{"part":{"id":"part_1","sessionID":"ses_1","messageID":"msg_1","type":"text","text":"checking the build","time":{"start":1,"end":2}}}}"#,
+            ),
+            &mut roles,
+        );
+        match event {
+            AgentEvent::AssistantText {
+                session_id,
+                message_id,
+                part_id,
+                text,
+            } => {
+                assert_eq!(session_id, "ses_1");
+                assert_eq!(message_id, "msg_1");
+                assert_eq!(part_id, "part_1");
+                assert_eq!(text, "checking the build");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ignores_user_and_incomplete_v1_text() {
+        let mut roles = HashMap::new();
+        normalize_v1_event_with_roles(
+            raw(
+                r#"{"type":"message.updated","properties":{"info":{"id":"msg_user","role":"user"}}}"#,
+            ),
+            &mut roles,
+        );
+        let user_text = normalize_v1_event_with_roles(
+            raw(
+                r#"{"type":"message.part.updated","properties":{"part":{"id":"part_1","sessionID":"ses_1","messageID":"msg_user","type":"text","text":"hi","time":{"start":1,"end":2}}}}"#,
+            ),
+            &mut roles,
+        );
+        assert!(matches!(user_text, AgentEvent::Other(_)));
+
+        let mut roles = HashMap::new();
+        normalize_v1_event_with_roles(
+            raw(
+                r#"{"type":"message.updated","properties":{"info":{"id":"msg_1","role":"assistant"}}}"#,
+            ),
+            &mut roles,
+        );
+        let incomplete = normalize_v1_event_with_roles(
+            raw(
+                r#"{"type":"message.part.updated","properties":{"part":{"id":"part_1","sessionID":"ses_1","messageID":"msg_1","type":"text","text":"partial","time":{"start":1}}}}"#,
+            ),
+            &mut roles,
+        );
+        assert!(matches!(incomplete, AgentEvent::Other(_)));
     }
 }

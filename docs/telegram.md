@@ -59,7 +59,10 @@ General is the management and unbound-session area.
   Use `◀ Newer` / `Older ▶` to page.
 - `/topic ID` creates or opens a topic for a session. It accepts an explicit
   session ID, a replied-to session, or this topic's bound session; it errors if
-  they are missing or conflict. It requires a forum.
+  they are missing or conflict. It requires a forum. A newly created topic is
+  seeded with the session's opencode history; the newest 20 Telegram-sized parts
+  are replayed, with a note pointing at `/export` when older parts are omitted.
+  The existing messages in General are left in place.
 - `/status` and `/help` work normally.
 - Plain messages are refused; use `/new`, `/list`, `/topic`, or reply to a
   session message.

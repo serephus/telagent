@@ -1268,7 +1268,31 @@ async fn open_session_topic(
         .create_session_topic(target.chat_id.0, session, "Started")
         .await
     {
-        Ok(conversation) => send_topic_link(bot, target, &session.session_id, conversation).await,
+        Ok(conversation) => {
+            send_topic_link(bot, target, &session.session_id, conversation).await?;
+            if let Err(error) = state.notifier.replay_history(conversation, session).await {
+                tracing::warn!(
+                    chat_id = conversation.chat_id,
+                    thread_id = ?conversation.thread_id,
+                    session_id = %session.session_id,
+                    %error,
+                    "failed to replay session history into its topic"
+                );
+                let topic_target = ChatTarget {
+                    chat_id: target.chat_id,
+                    thread_id: conversation.thread_id,
+                    is_forum: target.is_forum,
+                    is_topic: conversation.thread_id.is_some(),
+                };
+                let _ = send(
+                    bot,
+                    topic_target,
+                    format!("Could not replay session history: {error}"),
+                )
+                .await;
+            }
+            Ok(())
+        }
         Err(error) => {
             send(bot, target, format!("Could not create a topic: {error}")).await?;
             Ok(())

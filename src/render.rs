@@ -87,6 +87,30 @@ pub fn history_pastes(
     }
 }
 
+/// Renders history for a topic replay. When the history is longer than
+/// `max_parts`, keeps the newest parts and prepends a note pointing at
+/// `/export` for the full history.
+pub fn history_replay(
+    session: &SessionRecord,
+    messages: &[MessageWithParts],
+    max_bytes: usize,
+    max_parts: usize,
+) -> Vec<String> {
+    let mut parts = history_pastes(session, messages, max_bytes);
+    if max_parts == 0 || parts.len() <= max_parts {
+        return parts;
+    }
+
+    let omitted = parts.len() - max_parts;
+    let mut replay = Vec::with_capacity(max_parts + 1);
+    replay.push(format!(
+        "# {}\n\nEarlier history omitted ({omitted} Telegram parts). Use /export for the full history.",
+        session_title(session)
+    ));
+    replay.extend(parts.split_off(omitted));
+    replay
+}
+
 fn history_header(session: &SessionRecord, part: usize, total: usize) -> String {
     format!(
         "# {}\n\nSession: {}\nDirectory: {}\nPart: {}/{}\n",
@@ -855,6 +879,28 @@ mod tests {
             assert!(paste.contains("## Assistant"));
             assert!(paste.contains("Session: ses_1"));
         }
+    }
+
+    #[test]
+    fn history_replay_keeps_the_newest_parts_and_notes_omissions() {
+        let session = test_session();
+        let padding = "a".repeat(300);
+        let messages = (0..4)
+            .flat_map(|index| {
+                [
+                    test_message("user", &format!("question {index} {padding}")),
+                    test_message("assistant", &format!("answer {index} {padding}")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let all = history_pastes(&session, &messages, 700);
+        assert!(all.len() > 2);
+
+        let replay = history_replay(&session, &messages, 700, 2);
+        assert_eq!(replay.len(), 3);
+        assert!(replay[0].contains("Earlier history omitted"));
+        assert!(replay[0].contains("/export"));
+        assert_eq!(&replay[1..], &all[all.len() - 2..]);
     }
 
     fn parts_message(role: &str, parts: Vec<Part>) -> MessageWithParts {

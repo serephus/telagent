@@ -88,7 +88,8 @@ session arrive in the topic, and messages in the topic go to it.
 General, private chats, and chats without topics are the unbound area. They can
 hold any number of sessions. `/new` there creates an unbound session. Sessions
 started outside Telegram also belong here: their notifications go to General of
-every bound chat until you move them into a topic with `/topic`.
+every bound chat until you move them into a topic with `/topic`. A new topic is
+seeded with the session's recent opencode history.
 
 Commands with a session target resolve from the topic-bound session, an explicit
 ID, and the replied-to session. They error instead of guessing if the target is

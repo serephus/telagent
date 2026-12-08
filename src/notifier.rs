@@ -24,6 +24,7 @@ use crate::{
 };
 
 const MAX_NOTIFICATION_ATTEMPTS: i64 = 50;
+const MAX_HISTORY_REPLAY_PARTS: usize = 20;
 
 #[async_trait]
 trait TelegramTransport: Send + Sync {
@@ -478,6 +479,31 @@ impl Notifier {
             );
         }
         Ok(conversation)
+    }
+
+    pub async fn replay_history(
+        &self,
+        conversation: Conversation,
+        session: &SessionRecord,
+    ) -> Result<usize> {
+        let messages = self
+            .backend
+            .history(&session.session_id, &session.directory)
+            .await?;
+        let parts = render::history_replay(
+            session,
+            &messages,
+            self.config.notify.max_telegram_chars,
+            MAX_HISTORY_REPLAY_PARTS,
+        );
+        let mut sent = 0;
+        for part in parts {
+            sent += self
+                .send_chat_text(conversation, &session.session_id, "history", &part, None)
+                .await?
+                .len();
+        }
+        Ok(sent)
     }
 
     pub async fn close_topic(&self, conversation: Conversation) -> Result<()> {
@@ -1331,6 +1357,75 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn replays_history_into_the_topic() {
+        let (_dir, db) = test_db().await;
+        let conversation = Conversation {
+            chat_id: 1,
+            thread_id: Some(501),
+        };
+        db.set_conversation_session(conversation, "ses_1")
+            .await
+            .unwrap();
+        let session = SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_1".to_string(),
+            title: "Demo".to_string(),
+            directory: "/tmp/demo".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "idle".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            topic_closed: false,
+            last_active_at: 0,
+            updated_at: 0,
+        };
+        let router = Router::new().route(
+            "/session/{session_id}/message",
+            get(|| async {
+                Json(json!([
+                    {
+                        "info": {"id": "msg_1", "role": "user", "time": {"created": 1}},
+                        "parts": [{"type": "text", "text": "hello"}]
+                    },
+                    {
+                        "info": {
+                            "id": "msg_2",
+                            "role": "assistant",
+                            "time": {"created": 2, "completed": 3}
+                        },
+                        "parts": [{"type": "text", "text": "hi there"}]
+                    }
+                ]))
+            }),
+        );
+        let url = spawn(router).await;
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(db.clone(), transport.clone(), v1_backend(url));
+
+        let sent = notifier
+            .replay_history(conversation, &session)
+            .await
+            .unwrap();
+        assert_eq!(sent, 1);
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].chat_id, 1);
+        assert_eq!(sends[0].thread_id, Some(501));
+        assert!(sends[0].text.contains("hello"));
+        assert!(sends[0].text.contains("hi there"));
+        assert_eq!(
+            db.session_for_telegram_message(1, 1001)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ses_1")
         );
     }
 

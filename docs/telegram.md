@@ -158,9 +158,13 @@ that exhaust all retry attempts are recorded as dead letters, and `/status` show
 the most recent drops.
 
 Closing a topic drops that session's queued notifications and suppresses further
-ones until the topic is reopened. If a topic is deleted, the next send fails;
-telagent unbinds the session and falls back to General. When a bound session is
-deleted, telagent closes its forum topic.
+ones until the topic is reopened. If a topic is deleted, the next send fails and
+telagent unbinds the session and falls back to General. Running `/topic` or
+tapping a session in `/list` also recovers a closed or deleted binding: a closed
+topic is reopened, and a deleted topic is replaced with a new one. If `/topic`
+runs inside an unbound topic, that topic is bound to the session instead of
+creating another one. When a bound session is deleted, telagent closes its forum
+topic.
 
 `/retry [ID]` reschedules queued feedback for a session. `/status` reports queue
 depth, backend health, event/retry counters, stale sessions, and the last

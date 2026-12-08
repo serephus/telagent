@@ -1355,7 +1355,64 @@ async fn open_session_topic(
         .await?
         && conversation.thread_id.is_some()
     {
-        return send_topic_link(bot, state, target, &session.session_id, conversation).await;
+        if session.topic_closed {
+            match state.notifier.reopen_topic(conversation).await {
+                Ok(()) => {
+                    state
+                        .db
+                        .set_topic_closed(&session.session_id, false)
+                        .await?;
+                    return send_topic_link(bot, state, target, &session.session_id, conversation)
+                        .await;
+                }
+                Err(error) if crate::notifier::topic_not_modified(&error) => {
+                    state
+                        .db
+                        .set_topic_closed(&session.session_id, false)
+                        .await?;
+                    return send_topic_link(bot, state, target, &session.session_id, conversation)
+                        .await;
+                }
+                Err(error) if crate::notifier::topic_missing(&error) => {
+                    tracing::warn!(
+                        chat_id = conversation.chat_id,
+                        thread_id = ?conversation.thread_id,
+                        session_id = %session.session_id,
+                        %error,
+                        "stored session topic is missing; clearing the binding"
+                    );
+                    state
+                        .db
+                        .clear_session_conversation(&session.session_id)
+                        .await?;
+                    state
+                        .db
+                        .set_topic_closed(&session.session_id, false)
+                        .await?;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        chat_id = conversation.chat_id,
+                        thread_id = ?conversation.thread_id,
+                        session_id = %session.session_id,
+                        %error,
+                        "failed to reopen session topic"
+                    );
+                    send_session(
+                        bot,
+                        state,
+                        target,
+                        &session.session_id,
+                        "topic",
+                        format!("Could not reopen the session topic: {error}"),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            return send_topic_link(bot, state, target, &session.session_id, conversation).await;
+        }
     }
     if !target.is_forum {
         send_session(
@@ -1369,6 +1426,41 @@ async fn open_session_topic(
         .await?;
         return Ok(());
     }
+
+    if let Some(thread_id) = target.thread_id {
+        let conversation = Conversation {
+            chat_id: target.chat_id.0,
+            thread_id: Some(thread_id),
+        };
+        match state.db.conversation_session(conversation).await? {
+            Some(bound) if bound == session.session_id => {
+                state
+                    .db
+                    .set_topic_closed(&session.session_id, false)
+                    .await?;
+                return send_topic_link(bot, state, target, &session.session_id, conversation)
+                    .await;
+            }
+            Some(_) => {}
+            None => {
+                state
+                    .notifier
+                    .attach_session_topic(conversation, session, "Attached")
+                    .await?;
+                if let Err(error) = state.notifier.replay_history(conversation, session).await {
+                    tracing::warn!(
+                        chat_id = conversation.chat_id,
+                        thread_id = ?conversation.thread_id,
+                        session_id = %session.session_id,
+                        %error,
+                        "failed to replay session history into its topic"
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+
     match state
         .notifier
         .create_session_topic(target.chat_id.0, session, "Started")

@@ -137,10 +137,9 @@ impl Notifier {
     ) -> Result<(String, Vec<(i64, i32)>)> {
         let text = self
             .prepare_text(
-                &render::completion_message(session, body, context),
+                &render::completion_message(body, context),
                 "completion",
                 session,
-                context,
             )
             .await;
         let markup = completion_markup(&session.session_id);
@@ -359,12 +358,7 @@ impl Notifier {
         error: &str,
     ) -> Result<Vec<(i64, i32)>> {
         let text = self
-            .prepare_text(
-                &render::error_message(session, error),
-                "error",
-                session,
-                None,
-            )
+            .prepare_text(&render::error_message(error), "error", session)
             .await;
         let dedupe_id = unique_notification_id("error");
         self.notify_chats(
@@ -384,12 +378,7 @@ impl Notifier {
         request: &PermissionRequest,
     ) -> Result<Vec<(i64, i32)>> {
         let text = self
-            .prepare_text(
-                &render::permission_message(session, request),
-                "permission",
-                session,
-                None,
-            )
+            .prepare_text(&render::permission_message(request), "permission", session)
             .await;
         let payload = serde_json::to_string(request)?;
         self.notify_chats(
@@ -409,12 +398,7 @@ impl Notifier {
         request: &QuestionRequest,
     ) -> Result<Vec<(i64, i32)>> {
         let text = self
-            .prepare_text(
-                &render::question_message(session, request),
-                "question",
-                session,
-                None,
-            )
+            .prepare_text(&render::question_message(request), "question", session)
             .await;
         let payload = serde_json::to_string(request)?;
         self.notify_chats(
@@ -517,16 +501,7 @@ impl Notifier {
 
     pub async fn notify_created(&self, session: &SessionRecord) -> Result<Vec<(i64, i32)>> {
         let text = self
-            .prepare_text(
-                &format!(
-                    "Session started\nTitle: {}\nDirectory: {}",
-                    render::session_title(session),
-                    session.directory
-                ),
-                "created",
-                session,
-                None,
-            )
+            .prepare_text("Session started", "created", session)
             .await;
         let dedupe_id = unique_notification_id("created");
         self.notify_chats(
@@ -547,7 +522,7 @@ impl Notifier {
         part_id: &str,
         text: &str,
     ) -> Result<Vec<(i64, i32)>> {
-        let text = self.prepare_text(text, "step", session, None).await;
+        let text = self.prepare_text(text, "step", session).await;
         let dedupe_id = format!("{message_id}:{part_id}");
         self.notify_chats(&session.session_id, &dedupe_id, "step", &text, None, None)
             .await
@@ -740,20 +715,14 @@ impl Notifier {
         Ok(())
     }
 
-    async fn prepare_text(
-        &self,
-        text: &str,
-        kind: &str,
-        session: &SessionRecord,
-        context: Option<&SessionContext>,
-    ) -> String {
+    async fn prepare_text(&self, text: &str, kind: &str, session: &SessionRecord) -> String {
         if self.paste.should_paste(text) {
             let title = format!("telagent {kind} {}", session.session_id);
             match self.paste.upload(text, &title, None).await {
                 Ok(url) => {
                     return format!(
                         "{}\n\nFull message is too long for Telegram:\n{url}",
-                        render::session_metadata(kind, session, context)
+                        render::notification_kind_label(kind)
                     );
                 }
                 Err(error) => {
@@ -772,7 +741,19 @@ impl Notifier {
         text: &str,
         markup: Option<&NotificationMarkup>,
     ) -> Result<Vec<(i64, i32)>> {
-        let chunks = render::chunk_text(text, self.config.notify.max_telegram_chars);
+        let max_chars = self.config.notify.max_telegram_chars;
+        let chunks = if conversation.thread_id.is_none() && !session_id.is_empty() {
+            match self.db.get_session(&self.instance_id, session_id).await? {
+                Some(session) => {
+                    render::chunk_with_prefix(text, max_chars, &render::session_identity(&session))
+                }
+                None => {
+                    render::chunk_with_prefix(text, max_chars, &format!("Session: {session_id}"))
+                }
+            }
+        } else {
+            render::chunk_text(text, max_chars)
+        };
         let last_index = chunks.len().saturating_sub(1);
         let mut sent = Vec::new();
 
@@ -1146,7 +1127,8 @@ mod tests {
         assert!(db.list_notifications(10).await.unwrap().is_empty());
         let sends = transport.sends();
         assert_eq!(sends.len(), 1);
-        assert_eq!(sends[0].text, "done");
+        assert!(sends[0].text.contains("Session: ses_1"));
+        assert!(sends[0].text.ends_with("done"));
         assert_eq!(sends[0].markup, Some(completion_markup("ses_1")));
     }
 
@@ -1302,7 +1284,8 @@ mod tests {
         assert_eq!(sent.len(), 1);
         let sends = transport.sends();
         assert_eq!(sends.len(), 1);
-        assert_eq!(sends[0].text, "checking the build");
+        assert!(sends[0].text.contains("Session: ses_1"));
+        assert!(sends[0].text.ends_with("checking the build"));
         let (chat_id, message_id) = sent[0];
         assert_eq!(
             db.session_for_telegram_message(chat_id, message_id)
@@ -1525,6 +1508,68 @@ mod tests {
             .collect::<Vec<_>>();
         chats.sort_unstable();
         assert_eq!(chats, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn general_notifications_include_session_identity_but_topics_do_not() {
+        let (_dir, db) = test_db().await;
+        let session = SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_1".to_string(),
+            title: "Demo".to_string(),
+            directory: "/tmp/demo".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "busy".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            topic_closed: false,
+            last_active_at: 0,
+            updated_at: 0,
+        };
+        db.upsert_session(&session).await.unwrap();
+        db.set_conversation_session(
+            Conversation {
+                chat_id: 1,
+                thread_id: Some(10),
+            },
+            "ses_1",
+        )
+        .await
+        .unwrap();
+
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db.clone(),
+            transport.clone(),
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+
+        notifier
+            .notify_step(&session, "msg_1", "0", "topic step")
+            .await
+            .unwrap();
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].thread_id, Some(10));
+        assert_eq!(sends[0].text, "topic step");
+
+        db.clear_session_conversation("ses_1").await.unwrap();
+        db.set_session_home("ses_1", 1).await.unwrap();
+        notifier
+            .notify_step(&session, "msg_2", "0", "general step")
+            .await
+            .unwrap();
+
+        let sends = transport.sends();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[1].thread_id, None);
+        assert_eq!(
+            sends[1].text,
+            "Session: ses_1\nTitle: Demo\nDirectory: /tmp/demo\n\ngeneral step"
+        );
     }
 
     #[tokio::test]

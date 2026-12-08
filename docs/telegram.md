@@ -71,6 +71,16 @@ Tapping an existing topic returns an **Open topic** URL button using
 `t.me/c/<chat>/<thread>`. Bots cannot force the client to navigate; the button
 does that when tapped. The button is removed after one minute.
 
+## Session context in General
+
+General can contain interactions for any number of sessions. Every
+session-bound message sent to General therefore starts with the session ID,
+title, and directory. This covers notifications, assistant steps, feedback
+acknowledgements, permission and question answers, model changes, exports, and
+command replies. Dedicated topics omit this header because the topic already
+identifies the session. The header is repeated on every Telegram chunk of a
+long General message.
+
 If the bot cannot create topics, create one manually and run `/new` inside it.
 
 ## /new

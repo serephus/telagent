@@ -552,16 +552,8 @@ fn pack_turns(turns: Vec<Vec<HistoryBlock>>, limit: usize) -> Vec<Vec<HistoryBlo
     groups
 }
 
-pub fn completion_message(
-    session: &SessionRecord,
-    body: Option<&str>,
-    context: Option<&SessionContext>,
-) -> String {
-    let mut message = format!(
-        "Session finished\nTitle: {}\nDirectory: {}",
-        session_title(session),
-        session.directory
-    );
+pub fn completion_message(body: Option<&str>, context: Option<&SessionContext>) -> String {
+    let mut message = String::from("Session finished");
     message.push_str(&context_metadata(context));
     if let Some(body) = body {
         message.push_str("\n\n");
@@ -590,7 +582,7 @@ fn context_metadata(context: Option<&SessionContext>) -> String {
     metadata
 }
 
-fn notification_kind_label(kind: &str) -> &str {
+pub fn notification_kind_label(kind: &str) -> &str {
     match kind {
         "completion" => "Session finished",
         "error" => "Session error",
@@ -602,19 +594,17 @@ fn notification_kind_label(kind: &str) -> &str {
     }
 }
 
-pub fn session_metadata(
-    kind: &str,
-    session: &SessionRecord,
-    context: Option<&SessionContext>,
-) -> String {
+pub fn session_identity(session: &SessionRecord) -> String {
     format!(
-        "{}\nSession: {}\nTitle: {}\nDirectory: {}{}",
-        notification_kind_label(kind),
+        "Session: {}\nTitle: {}\nDirectory: {}",
         session.session_id,
         session_title(session),
-        session.directory,
-        context_metadata(context)
+        session.directory
     )
+}
+
+pub fn with_session_identity(session: &SessionRecord, text: &str) -> String {
+    format!("{}\n\n{}", session_identity(session), text.trim())
 }
 
 fn compact_tokens(tokens: u64) -> String {
@@ -627,21 +617,12 @@ fn compact_tokens(tokens: u64) -> String {
     }
 }
 
-pub fn error_message(session: &SessionRecord, error: &str) -> String {
-    format!(
-        "Session error\nTitle: {}\nDirectory: {}\n\n{}",
-        session_title(session),
-        session.directory,
-        error.trim()
-    )
+pub fn error_message(error: &str) -> String {
+    format!("Session error\n\n{}", error.trim())
 }
 
-pub fn permission_message(session: &SessionRecord, request: &PermissionRequest) -> String {
-    let mut message = format!(
-        "Permission requested\nTitle: {}\nPermission: {}",
-        session_title(session),
-        request.permission
-    );
+pub fn permission_message(request: &PermissionRequest) -> String {
+    let mut message = format!("Permission requested\nPermission: {}", request.permission);
     if !request.patterns.is_empty() {
         message.push_str("\nPatterns: ");
         message.push_str(&request.patterns.join(", "));
@@ -653,8 +634,8 @@ pub fn permission_message(session: &SessionRecord, request: &PermissionRequest) 
     message
 }
 
-pub fn question_message(session: &SessionRecord, request: &QuestionRequest) -> String {
-    let mut message = format!("Question\nTitle: {}", session_title(session));
+pub fn question_message(request: &QuestionRequest) -> String {
+    let mut message = String::from("Question");
     for (index, question) in request.questions.iter().enumerate() {
         message.push_str(&format!("\n\n{}. {}", index + 1, question.question));
         if !question.header.is_empty() {
@@ -710,6 +691,17 @@ pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
         .collect()
 }
 
+/// Splits text into Telegram-sized chunks and prepends `prefix` to every
+/// chunk. Used to attach session metadata to each message sent to General.
+pub fn chunk_with_prefix(text: &str, max_chars: usize, prefix: &str) -> Vec<String> {
+    let prefix_len = prefix.chars().count() + 2;
+    let limit = max_chars.saturating_sub(prefix_len).max(64);
+    chunk_text(text, limit)
+        .into_iter()
+        .map(|chunk| format!("{prefix}\n\n{chunk}"))
+        .collect()
+}
+
 pub fn truncate(text: &str, max_chars: usize) -> String {
     let mut result: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -745,49 +737,41 @@ mod tests {
 
     #[test]
     fn completion_message_includes_context() {
-        let session = SessionRecord {
-            instance_id: "instance".to_string(),
-            session_id: "ses_1".to_string(),
-            title: "Test".to_string(),
-            directory: "/tmp".to_string(),
-            project_id: None,
-            parent_id: None,
-            state: "idle".to_string(),
-            last_assistant_message_id: None,
-            last_notified_message_id: None,
-            notification_pending: false,
-            muted: false,
-            topic_closed: false,
-            last_active_at: 0,
-            updated_at: 0,
-        };
         let context = SessionContext {
             model: Some("gpt-5".to_string()),
             used_tokens: Some(750_000),
             context_limit: Some(1_000_000),
         };
 
-        let message = completion_message(&session, None, Some(&context));
+        let message = completion_message(None, Some(&context));
+        assert!(message.starts_with("Session finished"));
         assert!(message.contains("Model: gpt-5"));
         assert!(message.contains("Context: 75% (750k/1.0M)"));
     }
 
     #[test]
-    fn session_metadata_includes_session_and_context() {
+    fn session_identity_has_session_title_and_directory() {
         let session = test_session();
-        let context = SessionContext {
-            model: Some("gpt-5".to_string()),
-            used_tokens: Some(750_000),
-            context_limit: Some(1_000_000),
-        };
 
-        let metadata = session_metadata("completion", &session, Some(&context));
-        assert!(metadata.starts_with("Session finished"));
-        assert!(metadata.contains("Session: ses_1"));
-        assert!(metadata.contains("Title: Test"));
-        assert!(metadata.contains("Directory: /tmp"));
-        assert!(metadata.contains("Model: gpt-5"));
-        assert!(metadata.contains("Context: 75% (750k/1.0M)"));
+        let identity = session_identity(&session);
+        assert!(identity.starts_with("Session: ses_1"));
+        assert!(identity.contains("Title: Test"));
+        assert!(identity.contains("Directory: /tmp"));
+
+        let text = with_session_identity(&session, "done");
+        assert!(text.starts_with(&identity));
+        assert!(text.ends_with("\n\ndone"));
+    }
+
+    #[test]
+    fn chunk_with_prefix_puts_the_prefix_on_every_chunk() {
+        let text = "a".repeat(500);
+        let chunks = chunk_with_prefix(&text, 120, "Session: ses_1");
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("Session: ses_1\n\n"));
+            assert!(chunk.chars().count() <= 120);
+        }
     }
 
     fn test_session() -> SessionRecord {

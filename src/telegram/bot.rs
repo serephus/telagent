@@ -419,15 +419,7 @@ async fn start_session_unbound(
         .set_session_home(&session.session_id, target.chat_id.0)
         .await?;
 
-    let mut text = format!(
-        "Started session {}\n{}",
-        session.session_id,
-        if session.title.is_empty() {
-            session.directory.clone()
-        } else {
-            session.title.clone()
-        }
-    );
+    let mut text = String::from("Session started");
     if let Some(prompt) = prompt {
         match state
             .backend
@@ -444,7 +436,7 @@ async fn start_session_unbound(
             }
         }
     }
-    send_linked(bot, state, target, &session.session_id, "command", text).await?;
+    send_session(bot, state, target, &session.session_id, "command", text).await?;
     Ok(())
 }
 
@@ -535,12 +527,13 @@ async fn handle_command(
                     .as_ref()
                     .is_some_and(|session| session.state != "deleted")
                 {
-                    send(
+                    send_session(
                         bot,
+                        state,
                         target,
-                        format!(
-                            "This topic is already bound to {session_id}. Create a new topic or keep using that session."
-                        ),
+                        &session_id,
+                        "command",
+                        "This topic is already bound to a session. Create a new topic or keep using that session.",
                     )
                     .await?;
                     return Ok(());
@@ -563,15 +556,7 @@ async fn handle_command(
                         .db
                         .set_conversation_session(conversation, &session.session_id)
                         .await?;
-                    let mut text = format!(
-                        "Started session {}\n{}",
-                        session.session_id,
-                        if session.title.is_empty() {
-                            session.directory.clone()
-                        } else {
-                            session.title.clone()
-                        }
-                    );
+                    let mut text = String::from("Session started");
                     if let Some(prompt) = prompt {
                         match state
                             .backend
@@ -590,7 +575,7 @@ async fn handle_command(
                             }
                         }
                     }
-                    send_linked(bot, state, target, &session.session_id, "command", text).await?;
+                    send_session(bot, state, target, &session.session_id, "command", text).await?;
                 }
                 Err(error) => {
                     tracing::warn!(directory = %directory, %error, "failed to create session");
@@ -622,9 +607,12 @@ async fn handle_command(
                 return Ok(());
             };
             if !target.is_forum {
-                send(
+                send_session(
                     bot,
+                    state,
                     target,
+                    &session_id,
+                    "topic",
                     "Topics require a forum supergroup; use replies to a session message here.",
                 )
                 .await?;
@@ -646,17 +634,41 @@ async fn handle_command(
             else {
                 return Ok(());
             };
-            send(bot, target, format!("Compacting {session_id}...")).await?;
+            send_session(
+                bot,
+                state,
+                target,
+                &session_id,
+                "command",
+                "Compacting session...",
+            )
+            .await?;
             match state
                 .backend
                 .compact_session(&session_id, &state.session_directory(&session_id).await?)
                 .await
             {
                 Ok(()) => {
-                    send(bot, target, format!("Compacted {session_id}.")).await?;
+                    send_session(
+                        bot,
+                        state,
+                        target,
+                        &session_id,
+                        "command",
+                        "Compacted session.",
+                    )
+                    .await?;
                 }
                 Err(error) => {
-                    send(bot, target, format!("Compaction failed: {error}")).await?;
+                    send_session(
+                        bot,
+                        state,
+                        target,
+                        &session_id,
+                        "command",
+                        format!("Compaction failed: {error}"),
+                    )
+                    .await?;
                 }
             }
         }
@@ -795,11 +807,14 @@ async fn handle_command(
             };
             let muted = command == "mute";
             state.db.set_muted(&session_id, muted).await?;
-            send(
+            send_session(
                 bot,
+                state,
                 target,
+                &session_id,
+                "command",
                 format!(
-                    "{} notifications for {session_id}.",
+                    "{} session notifications.",
                     if muted { "Muted" } else { "Unmuted" }
                 ),
             )
@@ -825,10 +840,26 @@ async fn handle_command(
                 .await
             {
                 Ok(()) => {
-                    send(bot, target, format!("Aborted {session_id}.")).await?;
+                    send_session(
+                        bot,
+                        state,
+                        target,
+                        &session_id,
+                        "command",
+                        "Session aborted.",
+                    )
+                    .await?;
                 }
                 Err(error) => {
-                    send(bot, target, format!("Abort failed: {error}")).await?;
+                    send_session(
+                        bot,
+                        state,
+                        target,
+                        &session_id,
+                        "command",
+                        format!("Abort failed: {error}"),
+                    )
+                    .await?;
                 }
             }
         }
@@ -860,12 +891,23 @@ async fn handle_command(
             };
             let retried = state.db.retry_outbox(&session_id).await?;
             if retried == 0 {
-                send(bot, target, format!("No queued feedback for {session_id}.")).await?;
-            } else {
-                send(
+                send_session(
                     bot,
+                    state,
                     target,
-                    format!("Rescheduled {retried} queued message(s) for {session_id}."),
+                    &session_id,
+                    "command",
+                    "No queued feedback.",
+                )
+                .await?;
+            } else {
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &session_id,
+                    "command",
+                    format!("Rescheduled {retried} queued message(s)."),
                 )
                 .await?;
             }
@@ -919,7 +961,15 @@ async fn export_history(
         return Ok(());
     };
 
-    let progress = send_message(bot, target, format!("Exporting {session_id} history...")).await?;
+    let progress = send_session_message(
+        bot,
+        state,
+        target,
+        &session_id,
+        "export",
+        "Exporting session history...",
+    )
+    .await?;
     let result = export_history_upload(bot, state, target, &session_id, title, reveal).await;
     state
         .notifier
@@ -941,18 +991,42 @@ async fn export_history_upload(
     let messages = match state.backend.history(session_id, &directory).await {
         Ok(messages) => messages,
         Err(error) => {
-            send(bot, target, format!("Export failed: {error}")).await?;
+            send_session(
+                bot,
+                state,
+                target,
+                session_id,
+                "export",
+                format!("Export failed: {error}"),
+            )
+            .await?;
             return Ok(());
         }
     };
     if messages.is_empty() {
-        send(bot, target, "No history to export.").await?;
+        send_session(
+            bot,
+            state,
+            target,
+            session_id,
+            "export",
+            "No history to export.",
+        )
+        .await?;
         return Ok(());
     }
 
     let pastes = render::history_pastes(&session, &messages, state.paste.max_bytes());
     if pastes.is_empty() {
-        send(bot, target, "No history to export.").await?;
+        send_session(
+            bot,
+            state,
+            target,
+            session_id,
+            "export",
+            "No history to export.",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -980,20 +1054,20 @@ async fn export_history_upload(
                     urls.len()
                 );
                 append_export_urls(&mut message, &urls);
-                send_export_message(bot, state, target, &message).await?;
+                send_export_message(bot, state, target, session_id, &message).await?;
                 return Ok(());
             }
         }
     }
 
     let message = if urls.len() == 1 {
-        format!("Exported {session_id} history to {}", urls[0])
+        format!("Exported session history to {}", urls[0])
     } else {
-        let mut message = format!("Exported {session_id} history in {} parts:", urls.len());
+        let mut message = format!("Exported session history in {} parts:", urls.len());
         append_export_urls(&mut message, &urls);
         message
     };
-    send_export_message(bot, state, target, &message).await?;
+    send_export_message(bot, state, target, session_id, &message).await?;
 
     Ok(())
 }
@@ -1052,9 +1126,15 @@ async fn send_model_list(
         Err(error) => {
             let text = format!("Failed to list models: {error}");
             if let Some(message_id) = edit {
+                let text = match session_id {
+                    Some(session_id) => session_text(state, target, session_id, text).await?,
+                    None => text,
+                };
                 bot.edit_message_text(target.chat_id, message_id, text)
                     .link_preview_options(no_preview())
                     .await?;
+            } else if let Some(session_id) = session_id {
+                send_session(bot, state, target, session_id, "model", text).await?;
             } else {
                 send(bot, target, text).await?;
             }
@@ -1103,9 +1183,6 @@ async fn send_model_list(
     }
 
     let mut text = String::from("Models");
-    if let Some(session_id) = session_id {
-        text.push_str(&format!("\nSession: {session_id}"));
-    }
     text.push_str(&format!(
         "\nCurrent model: {}",
         current.as_deref().unwrap_or("unknown")
@@ -1119,10 +1196,16 @@ async fn send_model_list(
 
     let markup = InlineKeyboardMarkup::new(rows);
     if let Some(message_id) = edit {
+        let text = match session_id {
+            Some(session_id) => session_text(state, target, session_id, text).await?,
+            None => text,
+        };
         bot.edit_message_text(target.chat_id, message_id, text)
             .reply_markup(markup)
             .link_preview_options(no_preview())
             .await?;
+    } else if let Some(session_id) = session_id {
+        send_session_markup(bot, state, target, session_id, "model", text, markup).await?;
     } else {
         send_markup(bot, target, text, markup).await?;
     }
@@ -1163,14 +1246,25 @@ async fn switch_model_from_callback(
     let models = match state.backend.list_models(&directory).await {
         Ok(models) => models,
         Err(error) => {
-            send(bot, target, format!("Failed to list models: {error}")).await?;
+            send_session(
+                bot,
+                state,
+                target,
+                session_id,
+                "model",
+                format!("Failed to list models: {error}"),
+            )
+            .await?;
             return Ok(());
         }
     };
     let Some(model) = models.get(index) else {
-        send(
+        send_session(
             bot,
+            state,
             target,
+            session_id,
+            "model",
             "That model is no longer available. Use /model to list models again.",
         )
         .await?;
@@ -1187,15 +1281,26 @@ async fn switch_model_from_callback(
         .await
     {
         Ok(()) => {
-            send(
+            send_session(
                 bot,
+                state,
                 target,
-                format!("Model switched to {reference}\nSession: {session_id}"),
+                session_id,
+                "model",
+                format!("Model switched to {reference}."),
             )
             .await?;
         }
         Err(error) => {
-            send(bot, target, format!("Model switch failed: {error}")).await?;
+            send_session(
+                bot,
+                state,
+                target,
+                session_id,
+                "model",
+                format!("Model switch failed: {error}"),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1221,12 +1326,10 @@ async fn send_export_message(
     bot: &Bot,
     state: &AppState,
     target: ChatTarget,
+    session_id: &str,
     text: &str,
 ) -> Result<()> {
-    for chunk in render::chunk_text(text, state.config.notify.max_telegram_chars) {
-        send(bot, target, chunk).await?;
-    }
-    Ok(())
+    send_session(bot, state, target, session_id, "export", text).await
 }
 
 async fn load_session(state: &AppState, session_id: &str) -> Result<Option<SessionRecord>> {
@@ -1252,12 +1355,15 @@ async fn open_session_topic(
         .await?
         && conversation.thread_id.is_some()
     {
-        return send_topic_link(bot, target, &session.session_id, conversation).await;
+        return send_topic_link(bot, state, target, &session.session_id, conversation).await;
     }
     if !target.is_forum {
-        send(
+        send_session(
             bot,
+            state,
             target,
+            &session.session_id,
+            "topic",
             "Topics require a forum supergroup; use replies to a session message here.",
         )
         .await?;
@@ -1269,7 +1375,7 @@ async fn open_session_topic(
         .await
     {
         Ok(conversation) => {
-            send_topic_link(bot, target, &session.session_id, conversation).await?;
+            send_topic_link(bot, state, target, &session.session_id, conversation).await?;
             if let Err(error) = state.notifier.replay_history(conversation, session).await {
                 tracing::warn!(
                     chat_id = conversation.chat_id,
@@ -1284,9 +1390,12 @@ async fn open_session_topic(
                     is_forum: target.is_forum,
                     is_topic: conversation.thread_id.is_some(),
                 };
-                let _ = send(
+                let _ = send_session(
                     bot,
+                    state,
                     topic_target,
+                    &session.session_id,
+                    "topic",
                     format!("Could not replay session history: {error}"),
                 )
                 .await;
@@ -1294,7 +1403,15 @@ async fn open_session_topic(
             Ok(())
         }
         Err(error) => {
-            send(bot, target, format!("Could not create a topic: {error}")).await?;
+            send_session(
+                bot,
+                state,
+                target,
+                &session.session_id,
+                "topic",
+                format!("Could not create a topic: {error}"),
+            )
+            .await?;
             Ok(())
         }
     }
@@ -1302,6 +1419,7 @@ async fn open_session_topic(
 
 async fn send_topic_link(
     bot: &Bot,
+    state: &AppState,
     target: ChatTarget,
     session_id: &str,
     conversation: Conversation,
@@ -1312,10 +1430,13 @@ async fn send_topic_link(
     let url = reqwest::Url::parse(&topic_url(conversation.chat_id, thread_id))?;
     let markup =
         InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::url("Open topic", url)]]);
-    let message = send_markup(
+    let message = send_session_markup(
         bot,
+        state,
         target,
-        format!("Session {session_id} is in topic {thread_id}."),
+        session_id,
+        "topic",
+        format!("Topic: {thread_id}"),
         markup,
     )
     .await?;
@@ -1520,7 +1641,15 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
         }
         ["m", session_id] => {
             state.db.set_muted(session_id, true).await?;
-            send(bot, target, format!("Muted {session_id}.")).await?;
+            send_session(
+                bot,
+                state,
+                target,
+                session_id,
+                "command",
+                "Muted session notifications.",
+            )
+            .await?;
         }
         ["p", action, request_id] => {
             let reply = match *action {
@@ -1543,12 +1672,28 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
             if let Some(expected_chat) = pending.chat_id
                 && expected_chat != chat_id
             {
-                send(bot, target, "This request belongs to another chat.").await?;
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &pending.session_id,
+                    "permission",
+                    "This request belongs to another chat.",
+                )
+                .await?;
                 return Ok(());
             }
             if callback_expired(pending.created_at, state.config.security.callback_ttl_secs) {
                 let _ = state.forget_pending_request(request_id).await;
-                send(bot, target, "That request has expired.").await?;
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &pending.session_id,
+                    "permission",
+                    "That request has expired.",
+                )
+                .await?;
                 return Ok(());
             }
             match state
@@ -1565,11 +1710,7 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
                     let request = pending.payload.as_deref().and_then(|payload| {
                         serde_json::from_str::<PermissionRequest>(payload).ok()
                     });
-                    let mut text = format!(
-                        "Permission response sent: {}\nSession: {}",
-                        reply.as_str(),
-                        pending.session_id
-                    );
+                    let mut text = format!("Permission response sent: {}", reply.as_str());
                     if let Some(request) = request {
                         text.push_str(&format!("\nPermission: {}", request.permission));
                         if !request.patterns.is_empty() {
@@ -1579,13 +1720,22 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
                             ));
                         }
                     }
-                    send(bot, target, text).await?;
+                    send_session(bot, state, target, &pending.session_id, "permission", text)
+                        .await?;
                     if let Err(error) = state.forget_pending_request(request_id).await {
                         tracing::warn!(%error, request_id, "failed to remove permission request");
                     }
                 }
                 Err(error) => {
-                    send(bot, target, format!("Permission failed: {error}")).await?;
+                    send_session(
+                        bot,
+                        state,
+                        target,
+                        &pending.session_id,
+                        "permission",
+                        format!("Permission failed: {error}"),
+                    )
+                    .await?;
                 }
             }
         }
@@ -1598,30 +1748,71 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
                 send(bot, target, "That question has expired.").await?;
                 return Ok(());
             };
+            let session_id = pending.session_id.clone();
             if let Some(expected_chat) = pending.chat_id
                 && expected_chat != chat_id
             {
-                send(bot, target, "This request belongs to another chat.").await?;
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &session_id,
+                    "question",
+                    "This request belongs to another chat.",
+                )
+                .await?;
                 return Ok(());
             }
             if callback_expired(pending.created_at, state.config.security.callback_ttl_secs) {
                 let _ = state.forget_pending_request(request_id).await;
-                send(bot, target, "That question has expired.").await?;
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &session_id,
+                    "question",
+                    "That question has expired.",
+                )
+                .await?;
                 return Ok(());
             }
             let Some(payload) = pending.payload else {
-                send(bot, target, "Question payload is missing.").await?;
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &session_id,
+                    "question",
+                    "Question payload is missing.",
+                )
+                .await?;
                 return Ok(());
             };
             let request: QuestionRequest = serde_json::from_str(&payload)?;
             let question_index: usize = question_index.parse().unwrap_or(0);
             let option_index: usize = option_index.parse().unwrap_or(0);
             let Some(question) = request.questions.get(question_index) else {
-                send(bot, target, "Question index is invalid.").await?;
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &session_id,
+                    "question",
+                    "Question index is invalid.",
+                )
+                .await?;
                 return Ok(());
             };
             let Some(option) = question.options.get(option_index) else {
-                send(bot, target, "Option index is invalid.").await?;
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &session_id,
+                    "question",
+                    "Option index is invalid.",
+                )
+                .await?;
                 return Ok(());
             };
 
@@ -1631,8 +1822,8 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
             match state
                 .backend
                 .reply_question(
-                    &pending.session_id,
-                    &state.session_directory(&pending.session_id).await?,
+                    &session_id,
+                    &state.session_directory(&session_id).await?,
                     request_id,
                     &request,
                     answers,
@@ -1641,18 +1832,26 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
             {
                 Ok(()) => {
                     let _ = state.db.remove_pending_request(request_id).await;
-                    send(
+                    send_session(
                         bot,
+                        state,
                         target,
-                        format!(
-                            "Answer sent: {}\nSession: {}",
-                            option.label, pending.session_id
-                        ),
+                        &session_id,
+                        "question",
+                        format!("Answer sent: {}", option.label),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send(bot, target, format!("Question reply failed: {error}")).await?;
+                    send_session(
+                        bot,
+                        state,
+                        target,
+                        &session_id,
+                        "question",
+                        format!("Question reply failed: {error}"),
+                    )
+                    .await?;
                 }
             }
         }
@@ -1678,19 +1877,14 @@ async fn send_feedback(
         .await
     {
         Ok(()) => {
-            send_linked(
-                bot,
-                state,
-                target,
-                session_id,
-                "feedback",
-                format!("Sent to {session_id}."),
-            )
-            .await?;
+            send_session(bot, state, target, session_id, "feedback", "Feedback sent.").await?;
         }
         Err(error) => {
             state.db.enqueue_outbox(session_id, text).await?;
-            send_linked(bot, state, target,
+            send_session(
+                bot,
+                state,
+                target,
                 session_id,
                 "feedback",
                 format!(
@@ -1711,7 +1905,15 @@ async fn answer_pending_question(
     text: &str,
 ) -> Result<()> {
     let Some(payload) = &pending.payload else {
-        send(bot, target, "Question payload is missing.").await?;
+        send_session(
+            bot,
+            state,
+            target,
+            &pending.session_id,
+            "question",
+            "Question payload is missing.",
+        )
+        .await?;
         return Ok(());
     };
     let request: QuestionRequest = serde_json::from_str(payload)?;
@@ -1737,9 +1939,12 @@ async fn answer_pending_question(
         }
     } else {
         if lines.len() < request.questions.len() {
-            send(
+            send_session(
                 bot,
+                state,
                 target,
+                &pending.session_id,
+                "question",
                 format!(
                     "This request has {} questions. Send one answer per line.",
                     request.questions.len()
@@ -1768,10 +1973,26 @@ async fn answer_pending_question(
     {
         Ok(()) => {
             let _ = state.db.remove_pending_request(&pending.request_id).await;
-            send(bot, target, "Answer sent.").await?;
+            send_session(
+                bot,
+                state,
+                target,
+                &pending.session_id,
+                "question",
+                "Answer sent.",
+            )
+            .await?;
         }
         Err(error) => {
-            send(bot, target, format!("Question reply failed: {error}")).await?;
+            send_session(
+                bot,
+                state,
+                target,
+                &pending.session_id,
+                "question",
+                format!("Question reply failed: {error}"),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1897,6 +2118,93 @@ fn resolve_directory(requested: &str, base: &str) -> PathBuf {
     }
 }
 
+async fn session_text(
+    state: &AppState,
+    target: ChatTarget,
+    session_id: &str,
+    text: impl Into<String>,
+) -> Result<String> {
+    let text = text.into();
+    if target.thread_id.is_some() || session_id.is_empty() {
+        return Ok(text);
+    }
+    let session = state.get_or_placeholder_session(session_id).await?;
+    Ok(render::with_session_identity(&session, &text))
+}
+
+async fn send_session(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    session_id: &str,
+    kind: &str,
+    text: impl Into<String>,
+) -> Result<()> {
+    let text = text.into();
+    let max_chars = state.config.notify.max_telegram_chars;
+    let chunks = if target.thread_id.is_none() && !session_id.is_empty() {
+        let session = state.get_or_placeholder_session(session_id).await?;
+        render::chunk_with_prefix(&text, max_chars, &render::session_identity(&session))
+    } else {
+        render::chunk_text(&text, max_chars)
+    };
+    for chunk in chunks {
+        send_linked(bot, state, target, session_id, kind, chunk).await?;
+    }
+    Ok(())
+}
+
+async fn send_session_message(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    session_id: &str,
+    kind: &str,
+    text: impl Into<String>,
+) -> Result<Message> {
+    let text = session_text(state, target, session_id, text).await?;
+    let message = send_message(bot, target, text).await?;
+    link_session_message(state, target, message.id, session_id, kind).await;
+    Ok(message)
+}
+
+async fn send_session_markup(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    session_id: &str,
+    kind: &str,
+    text: impl Into<String>,
+    markup: InlineKeyboardMarkup,
+) -> Result<Message> {
+    let text = session_text(state, target, session_id, text).await?;
+    let message = send_markup(bot, target, text, markup).await?;
+    link_session_message(state, target, message.id, session_id, kind).await;
+    Ok(message)
+}
+
+async fn link_session_message(
+    state: &AppState,
+    target: ChatTarget,
+    message_id: MessageId,
+    session_id: &str,
+    kind: &str,
+) {
+    if let Err(error) = state
+        .db
+        .store_telegram_message(target.chat_id.0, message_id.0, session_id, kind)
+        .await
+    {
+        tracing::warn!(
+            chat_id = target.chat_id.0,
+            message_id = message_id.0,
+            session_id,
+            %error,
+            "failed to link telegram message to session"
+        );
+    }
+}
+
 async fn send_message(bot: &Bot, target: ChatTarget, text: impl Into<String>) -> Result<Message> {
     let mut request = bot
         .send_message(target.chat_id, text.into())
@@ -1927,19 +2235,7 @@ async fn send_linked(
     text: impl Into<String>,
 ) -> Result<()> {
     let message = send_message(bot, target, text).await?;
-    if let Err(error) = state
-        .db
-        .store_telegram_message(target.chat_id.0, message.id.0, session_id, kind)
-        .await
-    {
-        tracing::warn!(
-            chat_id = target.chat_id.0,
-            message_id = message.id.0,
-            session_id,
-            %error,
-            "failed to link telegram message to session"
-        );
-    }
+    link_session_message(state, target, message.id, session_id, kind).await;
     Ok(())
 }
 

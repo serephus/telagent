@@ -87,16 +87,29 @@ pub fn history_pastes(
     }
 }
 
-/// Renders history for a topic replay. When the history is longer than
-/// `max_parts`, keeps the newest parts and prepends a note pointing at
-/// `/export` for the full history.
+/// Renders the conversational part of history for a topic replay: user
+/// prompts and assistant text, including mid-turn replies. Tool calls,
+/// reasoning, patches, and other non-text parts are omitted. When the history
+/// is longer than `max_parts`, keeps the newest parts and prepends a note
+/// pointing at `/export` for the full history.
 pub fn history_replay(
     session: &SessionRecord,
     messages: &[MessageWithParts],
-    max_bytes: usize,
+    max_chars: usize,
     max_parts: usize,
 ) -> Vec<String> {
-    let mut parts = history_pastes(session, messages, max_bytes);
+    let mut parts = Vec::new();
+    for message in messages {
+        let Some(text) = replay_text(message) else {
+            continue;
+        };
+        let heading = if message.is_assistant() {
+            "Assistant"
+        } else {
+            "User"
+        };
+        parts.extend(chunk_with_prefix(&text, max_chars, heading));
+    }
     if max_parts == 0 || parts.len() <= max_parts {
         return parts;
     }
@@ -109,6 +122,19 @@ pub fn history_replay(
     ));
     replay.extend(parts.split_off(omitted));
     replay
+}
+
+fn replay_text(message: &MessageWithParts) -> Option<String> {
+    let text = message
+        .parts
+        .iter()
+        .filter(|part| part.kind == "text" && !part.ignored)
+        .filter_map(|part| part.text.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.is_empty()).then_some(text)
 }
 
 fn history_header(session: &SessionRecord, part: usize, total: usize) -> String {
@@ -877,7 +903,7 @@ mod tests {
                 ]
             })
             .collect::<Vec<_>>();
-        let all = history_pastes(&session, &messages, 700);
+        let all = history_replay(&session, &messages, 700, 0);
         assert!(all.len() > 2);
 
         let replay = history_replay(&session, &messages, 700, 2);
@@ -885,6 +911,80 @@ mod tests {
         assert!(replay[0].contains("Earlier history omitted"));
         assert!(replay[0].contains("/export"));
         assert_eq!(&replay[1..], &all[all.len() - 2..]);
+    }
+
+    #[test]
+    fn history_replay_includes_only_user_and_assistant_text() {
+        let messages = vec![
+            parts_message(
+                "user",
+                vec![
+                    Part {
+                        kind: "text".to_string(),
+                        text: Some("hello".to_string()),
+                        ..Default::default()
+                    },
+                    Part {
+                        kind: "file".to_string(),
+                        filename: Some("diagram.png".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            parts_message(
+                "assistant",
+                vec![
+                    Part {
+                        kind: "reasoning".to_string(),
+                        text: Some("weighing options".to_string()),
+                        ..Default::default()
+                    },
+                    Part {
+                        kind: "tool".to_string(),
+                        tool: Some("bash".to_string()),
+                        ..Default::default()
+                    },
+                    Part {
+                        kind: "text".to_string(),
+                        text: Some("working".to_string()),
+                        ..Default::default()
+                    },
+                    Part {
+                        kind: "text".to_string(),
+                        text: Some("hidden".to_string()),
+                        ignored: true,
+                        ..Default::default()
+                    },
+                ],
+            ),
+            parts_message(
+                "assistant",
+                vec![Part {
+                    kind: "tool".to_string(),
+                    tool: Some("read".to_string()),
+                    ..Default::default()
+                }],
+            ),
+            parts_message(
+                "assistant",
+                vec![Part {
+                    kind: "text".to_string(),
+                    text: Some("mid-turn reply".to_string()),
+                    ..Default::default()
+                }],
+            ),
+        ];
+
+        let replay = history_replay(&test_session(), &messages, 4096, 0);
+        assert_eq!(replay.len(), 3);
+        assert_eq!(replay[0], "User\n\nhello");
+        assert_eq!(replay[1], "Assistant\n\nworking");
+        assert_eq!(replay[2], "Assistant\n\nmid-turn reply");
+        let joined = replay.join("\n");
+        assert!(!joined.contains("weighing options"));
+        assert!(!joined.contains("bash"));
+        assert!(!joined.contains("diagram.png"));
+        assert!(!joined.contains("hidden"));
     }
 
     fn parts_message(role: &str, parts: Vec<Part>) -> MessageWithParts {

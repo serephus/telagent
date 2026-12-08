@@ -39,6 +39,8 @@ trait TelegramTransport: Send + Sync {
 
     async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i32>;
 
+    async fn reopen_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()>;
+
     async fn close_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()>;
 }
 
@@ -86,6 +88,13 @@ impl TelegramTransport for BotTransport {
             .create_forum_topic(ChatId(chat_id), name.to_string())
             .await?;
         Ok(topic.thread_id.0.0)
+    }
+
+    async fn reopen_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()> {
+        self.bot
+            .reopen_forum_topic(ChatId(chat_id), ThreadId(MessageId(thread_id)))
+            .await?;
+        Ok(())
     }
 
     async fn close_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()> {
@@ -437,12 +446,27 @@ impl Notifier {
             chat_id,
             thread_id: Some(thread_id),
         };
+        self.attach_session_topic(conversation, session, verb)
+            .await?;
+        Ok(conversation)
+    }
+
+    pub async fn attach_session_topic(
+        &self,
+        conversation: Conversation,
+        session: &SessionRecord,
+        verb: &str,
+    ) -> Result<()> {
+        let Some(thread_id) = conversation.thread_id else {
+            bail!("conversation has no topic");
+        };
         self.db
             .clear_session_conversation(&session.session_id)
             .await?;
         self.db
             .set_conversation_session(conversation, &session.session_id)
             .await?;
+        self.db.set_topic_closed(&session.session_id, false).await?;
 
         let text = format!(
             "{verb} session\nTitle: {}\nDirectory: {}\nSession: {}",
@@ -455,14 +479,14 @@ impl Notifier {
             .await
         {
             tracing::warn!(
-                chat_id,
+                chat_id = conversation.chat_id,
                 thread_id,
                 session_id = %session.session_id,
                 %error,
                 "failed to send session topic starter"
             );
         }
-        Ok(conversation)
+        Ok(())
     }
 
     pub async fn replay_history(
@@ -488,6 +512,15 @@ impl Notifier {
                 .len();
         }
         Ok(sent)
+    }
+
+    pub async fn reopen_topic(&self, conversation: Conversation) -> Result<()> {
+        let Some(thread_id) = conversation.thread_id else {
+            return Ok(());
+        };
+        self.transport
+            .reopen_forum_topic(conversation.chat_id, thread_id)
+            .await
     }
 
     pub async fn close_topic(&self, conversation: Conversation) -> Result<()> {
@@ -801,13 +834,21 @@ fn request_is_pending(
 
 type NotificationMarkup = Vec<Vec<(String, String)>>;
 
-fn topic_missing(error: &anyhow::Error) -> bool {
+pub(crate) fn topic_missing(error: &anyhow::Error) -> bool {
     let message = error.to_string().to_lowercase();
     message.contains("message thread not found")
         || message.contains("thread not found")
         || message.contains("topic deleted")
         || message.contains("topic_deleted")
         || message.contains("topic not found")
+        || message.contains("topic_id_invalid")
+}
+
+pub(crate) fn topic_not_modified(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .to_lowercase()
+        .contains("topic_not_modified")
 }
 
 fn topic_name(session: &SessionRecord) -> String {
@@ -923,6 +964,7 @@ mod tests {
         sends: Vec<SentMessage>,
         deleted: Vec<(i64, i32)>,
         topics: Vec<(i64, String)>,
+        reopened_topics: Vec<(i64, i32)>,
         closed_topics: Vec<(i64, i32)>,
     }
 
@@ -938,6 +980,7 @@ mod tests {
                     sends: Vec::new(),
                     deleted: Vec::new(),
                     topics: Vec::new(),
+                    reopened_topics: Vec::new(),
                     closed_topics: Vec::new(),
                 }),
             }
@@ -949,6 +992,10 @@ mod tests {
 
         fn topics(&self) -> Vec<(i64, String)> {
             self.state.lock().unwrap().topics.clone()
+        }
+
+        fn reopened_topics(&self) -> Vec<(i64, i32)> {
+            self.state.lock().unwrap().reopened_topics.clone()
         }
 
         fn closed_topics(&self) -> Vec<(i64, i32)> {
@@ -991,6 +1038,15 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.topics.push((chat_id, name.to_string()));
             Ok(500 + state.topics.len() as i32)
+        }
+
+        async fn reopen_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .reopened_topics
+                .push((chat_id, thread_id));
+            Ok(())
         }
 
         async fn close_forum_topic(&self, chat_id: i64, thread_id: i32) -> Result<()> {
@@ -1180,7 +1236,12 @@ mod tests {
             "opencode v2 request failed with 400 Bad Request: message thread not found"
         )));
         assert!(topic_missing(&anyhow!("Bad Request: TOPIC_DELETED")));
+        assert!(topic_missing(&anyhow!("Bad Request: TOPIC_ID_INVALID")));
+        assert!(topic_not_modified(&anyhow!(
+            "Bad Request: TOPIC_NOT_MODIFIED"
+        )));
         assert!(!topic_missing(&anyhow!("network down")));
+        assert!(!topic_not_modified(&anyhow!("network down")));
     }
 
     #[tokio::test]
@@ -1311,10 +1372,11 @@ mod tests {
             last_notified_message_id: None,
             notification_pending: false,
             muted: false,
-            topic_closed: false,
+            topic_closed: true,
             last_active_at: 0,
             updated_at: 0,
         };
+        db.upsert_session(&session).await.unwrap();
         let transport = Arc::new(FakeTransport::new(false));
         let notifier = notifier(
             db.clone(),
@@ -1327,6 +1389,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(conversation.thread_id, Some(501));
+        assert!(
+            !db.get_session("i", "ses_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .topic_closed
+        );
         assert_eq!(transport.topics(), vec![(1, "Demo".to_string())]);
         assert_eq!(
             db.conversation_session(conversation).await.unwrap(),
@@ -1415,7 +1484,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closes_bound_topics_only() {
+    async fn attaching_a_topic_replaces_a_stale_binding() {
+        let (_dir, db) = test_db().await;
+        let session = SessionRecord {
+            instance_id: "i".to_string(),
+            session_id: "ses_1".to_string(),
+            title: "Demo".to_string(),
+            directory: "/tmp/demo".to_string(),
+            project_id: None,
+            parent_id: None,
+            state: "idle".to_string(),
+            last_assistant_message_id: None,
+            last_notified_message_id: None,
+            notification_pending: false,
+            muted: false,
+            topic_closed: true,
+            last_active_at: 0,
+            updated_at: 0,
+        };
+        db.upsert_session(&session).await.unwrap();
+        let old = Conversation {
+            chat_id: 1,
+            thread_id: Some(7),
+        };
+        let new = Conversation {
+            chat_id: 1,
+            thread_id: Some(8),
+        };
+        db.set_conversation_session(old, "ses_1").await.unwrap();
+
+        let transport = Arc::new(FakeTransport::new(false));
+        let notifier = notifier(
+            db.clone(),
+            transport,
+            v1_backend("http://127.0.0.1:1".to_string()),
+        );
+        notifier
+            .attach_session_topic(new, &session, "Attached")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.conversation_for_session("ses_1").await.unwrap(),
+            Some(new)
+        );
+        assert_eq!(db.conversation_session(old).await.unwrap(), None);
+        assert!(
+            !db.get_session("i", "ses_1")
+                .await
+                .unwrap()
+                .unwrap()
+                .topic_closed
+        );
+    }
+
+    #[tokio::test]
+    async fn closes_and_reopens_bound_topics_only() {
         let (_dir, db) = test_db().await;
         let transport = Arc::new(FakeTransport::new(false));
         let notifier = notifier(
@@ -1438,7 +1562,22 @@ mod tests {
             })
             .await
             .unwrap();
+        notifier
+            .reopen_topic(Conversation {
+                chat_id: 1,
+                thread_id: Some(7),
+            })
+            .await
+            .unwrap();
+        notifier
+            .reopen_topic(Conversation {
+                chat_id: 1,
+                thread_id: None,
+            })
+            .await
+            .unwrap();
         assert_eq!(transport.closed_topics(), vec![(1, 7)]);
+        assert_eq!(transport.reopened_topics(), vec![(1, 7)]);
     }
 
     #[tokio::test]

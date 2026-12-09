@@ -89,9 +89,9 @@ General, private chats, and chats without topics are the unbound area. They can
 hold any number of sessions. `/new` there creates an unbound session. Sessions
 started outside Telegram also belong here: their notifications go to General of
 every bound chat until you move them into a topic with `/topic`. A new topic is
-seeded with the session's recent conversation history, without tool calls or
-reasoning. Session-bound messages in General carry a session ID, title, and
-directory header; topic messages omit it.
+seeded with each turn's user prompt and final agent response, without mid-turn
+replies, tool calls, or reasoning. Session-bound messages in General carry a
+session ID, title, and directory header; topic messages omit it.
 
 Commands with a session target resolve from the topic-bound session, an explicit
 ID, and the replied-to session. They error instead of guessing if the target is

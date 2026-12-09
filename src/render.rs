@@ -87,11 +87,11 @@ pub fn history_pastes(
     }
 }
 
-/// Renders the conversational part of history for a topic replay: user
-/// prompts and assistant text, including mid-turn replies. Tool calls,
-/// reasoning, patches, and other non-text parts are omitted. When the history
-/// is longer than `max_parts`, keeps the newest parts and prepends a note
-/// pointing at `/export` for the full history.
+/// Renders the conversational part of history for a topic replay: the user
+/// prompt and the final assistant text of each turn. Mid-turn assistant
+/// replies, tool calls, reasoning, patches, and other non-text parts are
+/// omitted. When the history is longer than `max_parts`, keeps the newest
+/// parts and prepends a note pointing at `/export` for the full history.
 pub fn history_replay(
     session: &SessionRecord,
     messages: &[MessageWithParts],
@@ -99,16 +99,9 @@ pub fn history_replay(
     max_parts: usize,
 ) -> Vec<String> {
     let mut parts = Vec::new();
-    for message in messages {
-        let Some(text) = replay_text(message) else {
-            continue;
-        };
-        let heading = if message.is_assistant() {
-            "Assistant"
-        } else {
-            "User"
-        };
-        parts.extend(chunk_with_prefix(&text, max_chars, heading));
+    for (prompt, response) in replay_turns(messages) {
+        let text = render_replay_turn(&prompt, response.as_deref());
+        parts.extend(chunk_text(&text, max_chars));
     }
     if max_parts == 0 || parts.len() <= max_parts {
         return parts;
@@ -122,6 +115,45 @@ pub fn history_replay(
     ));
     replay.extend(parts.split_off(omitted));
     replay
+}
+
+fn replay_turns(messages: &[MessageWithParts]) -> Vec<(String, Option<String>)> {
+    let mut turns = Vec::new();
+    let mut prompt = String::new();
+    let mut response = None;
+    for message in messages {
+        let Some(text) = replay_text(message) else {
+            continue;
+        };
+        if message.is_assistant() {
+            response = Some(text);
+            continue;
+        }
+        if !prompt.is_empty() || response.is_some() {
+            turns.push((std::mem::take(&mut prompt), response.take()));
+        }
+        prompt = text;
+    }
+    if !prompt.is_empty() || response.is_some() {
+        turns.push((prompt, response));
+    }
+    turns
+}
+
+fn render_replay_turn(prompt: &str, response: Option<&str>) -> String {
+    let mut text = String::new();
+    if !prompt.is_empty() {
+        text.push_str("User\n\n");
+        text.push_str(prompt);
+    }
+    if let Some(response) = response {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Assistant\n\n");
+        text.push_str(response);
+    }
+    text
 }
 
 fn replay_text(message: &MessageWithParts) -> Option<String> {
@@ -914,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn history_replay_includes_only_user_and_assistant_text() {
+    fn history_replay_keeps_one_prompt_and_the_final_response_per_turn() {
         let messages = vec![
             parts_message(
                 "user",
@@ -969,18 +1001,38 @@ mod tests {
                 "assistant",
                 vec![Part {
                     kind: "text".to_string(),
-                    text: Some("mid-turn reply".to_string()),
+                    text: Some("final answer".to_string()),
+                    ..Default::default()
+                }],
+            ),
+            parts_message(
+                "user",
+                vec![Part {
+                    kind: "text".to_string(),
+                    text: Some("next question".to_string()),
+                    ..Default::default()
+                }],
+            ),
+            parts_message(
+                "assistant",
+                vec![Part {
+                    kind: "text".to_string(),
+                    text: Some("next answer".to_string()),
                     ..Default::default()
                 }],
             ),
         ];
 
         let replay = history_replay(&test_session(), &messages, 4096, 0);
-        assert_eq!(replay.len(), 3);
-        assert_eq!(replay[0], "User\n\nhello");
-        assert_eq!(replay[1], "Assistant\n\nworking");
-        assert_eq!(replay[2], "Assistant\n\nmid-turn reply");
+        assert_eq!(
+            replay,
+            vec![
+                "User\n\nhello\n\nAssistant\n\nfinal answer".to_string(),
+                "User\n\nnext question\n\nAssistant\n\nnext answer".to_string(),
+            ]
+        );
         let joined = replay.join("\n");
+        assert!(!joined.contains("working"));
         assert!(!joined.contains("weighing options"));
         assert!(!joined.contains("bash"));
         assert!(!joined.contains("diagram.png"));

@@ -1465,22 +1465,19 @@ mod tests {
             .replay_history(conversation, &session)
             .await
             .unwrap();
-        assert_eq!(sent, 2);
+        assert_eq!(sent, 1);
         let sends = transport.sends();
-        assert_eq!(sends.len(), 2);
+        assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].chat_id, 1);
         assert_eq!(sends[0].thread_id, Some(501));
-        assert_eq!(sends[0].text, "User\n\nhello");
-        assert_eq!(sends[1].text, "Assistant\n\nhi there");
-        for message_id in [1001, 1002] {
-            assert_eq!(
-                db.session_for_telegram_message(1, message_id)
-                    .await
-                    .unwrap()
-                    .as_deref(),
-                Some("ses_1")
-            );
-        }
+        assert_eq!(sends[0].text, "User\n\nhello\n\nAssistant\n\nhi there");
+        assert_eq!(
+            db.session_for_telegram_message(1, 1001)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("ses_1")
+        );
     }
 
     #[tokio::test]

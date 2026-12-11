@@ -16,7 +16,7 @@ use crate::{
     app::AppState,
     opencode::types::{ModelInfo, ModelRef, PermissionReply, PermissionRequest, QuestionRequest},
     pairing, render,
-    state::{Conversation, SessionRecord},
+    state::{Conversation, PendingRequest, SessionRecord},
 };
 
 pub type HandlerResult = ResponseResult<()>;
@@ -1689,6 +1689,10 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
     }
 
     let data = callback.data.as_deref().unwrap_or("");
+    if let Some((action, request_id)) = render::parse_question_action(data) {
+        handle_question_action(bot, state, target, chat_id, request_id, action).await?;
+        return Ok(());
+    }
     let parts: Vec<&str> = data.split(':').collect();
     match parts.as_slice() {
         ["l", page] => {
@@ -1831,76 +1835,147 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
                 }
             }
         }
-        ["q", question_index, option_index, request_id] => {
-            let Some(pending) = state
-                .db
-                .get_pending_request(conversation, request_id)
-                .await?
-            else {
-                send(bot, target, "That question has expired.").await?;
-                return Ok(());
-            };
-            let session_id = pending.session_id.clone();
-            if let Some(expected_chat) = pending.chat_id
-                && expected_chat != chat_id
-            {
-                send_session(
+        _ => {
+            send(bot, target, "Unknown action.").await?;
+        }
+    }
+
+    Ok(())
+}
+
+struct PendingQuestion {
+    pending: PendingRequest,
+    request: QuestionRequest,
+}
+
+async fn load_pending_question(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    chat_id: i64,
+    request_id: &str,
+) -> Result<Option<PendingQuestion>> {
+    let conversation = target.conversation();
+    let Some(pending) = state
+        .db
+        .get_pending_request(conversation, request_id)
+        .await?
+    else {
+        send(bot, target, "That question has expired.").await?;
+        return Ok(None);
+    };
+    if let Some(expected_chat) = pending.chat_id
+        && expected_chat != chat_id
+    {
+        send_session(
+            bot,
+            state,
+            target,
+            &pending.session_id,
+            "question",
+            "This request belongs to another chat.",
+        )
+        .await?;
+        return Ok(None);
+    }
+    if callback_expired(pending.created_at, state.config.security.callback_ttl_secs) {
+        let _ = state.forget_pending_request(request_id).await;
+        send_session(
+            bot,
+            state,
+            target,
+            &pending.session_id,
+            "question",
+            "That request has expired.",
+        )
+        .await?;
+        return Ok(None);
+    }
+    let Some(payload) = pending.payload.as_deref() else {
+        send_session(
+            bot,
+            state,
+            target,
+            &pending.session_id,
+            "question",
+            "Question payload is missing.",
+        )
+        .await?;
+        return Ok(None);
+    };
+    let request: QuestionRequest = serde_json::from_str(payload)?;
+    Ok(Some(PendingQuestion { pending, request }))
+}
+
+fn question_step(pending: &PendingRequest, request: &QuestionRequest) -> usize {
+    pending.step.min(request.questions.len().saturating_sub(1))
+}
+
+fn question_answers(pending: &PendingRequest, request: &QuestionRequest) -> Vec<Vec<String>> {
+    let mut answers = pending.answers.clone();
+    answers.resize(request.questions.len(), Vec::new());
+    answers
+}
+
+fn rows_to_markup(rows: Vec<Vec<(String, String)>>) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(
+        rows.into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|(text, data)| InlineKeyboardButton::callback(text, data))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+async fn handle_question_action(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    chat_id: i64,
+    request_id: &str,
+    action: render::QuestionAction,
+) -> Result<()> {
+    let Some(question) = load_pending_question(bot, state, target, chat_id, request_id).await?
+    else {
+        return Ok(());
+    };
+    let request = &question.request;
+    let step = question_step(&question.pending, request);
+
+    match action {
+        render::QuestionAction::Select {
+            question: index,
+            option,
+        } => {
+            if index != step {
+                send(
                     bot,
-                    state,
                     target,
-                    &session_id,
-                    "question",
-                    "This request belongs to another chat.",
+                    "That button is from an older step. Use the latest message.",
                 )
                 .await?;
                 return Ok(());
             }
-            if callback_expired(pending.created_at, state.config.security.callback_ttl_secs) {
-                let _ = state.forget_pending_request(request_id).await;
+            let Some(info) = request.questions.get(index) else {
                 send_session(
                     bot,
                     state,
                     target,
-                    &session_id,
-                    "question",
-                    "That question has expired.",
-                )
-                .await?;
-                return Ok(());
-            }
-            let Some(payload) = pending.payload else {
-                send_session(
-                    bot,
-                    state,
-                    target,
-                    &session_id,
-                    "question",
-                    "Question payload is missing.",
-                )
-                .await?;
-                return Ok(());
-            };
-            let request: QuestionRequest = serde_json::from_str(&payload)?;
-            let question_index: usize = question_index.parse().unwrap_or(0);
-            let option_index: usize = option_index.parse().unwrap_or(0);
-            let Some(question) = request.questions.get(question_index) else {
-                send_session(
-                    bot,
-                    state,
-                    target,
-                    &session_id,
+                    &question.pending.session_id,
                     "question",
                     "Question index is invalid.",
                 )
                 .await?;
                 return Ok(());
             };
-            let Some(option) = question.options.get(option_index) else {
+            let Some(option) = info.options.get(option) else {
                 send_session(
                     bot,
                     state,
                     target,
-                    &session_id,
+                    &question.pending.session_id,
                     "question",
                     "Option index is invalid.",
                 )
@@ -1908,50 +1983,211 @@ async fn handle_callback(bot: &Bot, state: &AppState, callback: &CallbackQuery) 
                 return Ok(());
             };
 
-            let mut answers = vec![Vec::new(); request.questions.len()];
-            answers[question_index] =
-                vec![option.value.clone().unwrap_or_else(|| option.label.clone())];
-            match state
-                .backend
-                .reply_question(
-                    &session_id,
-                    &state.session_directory(&session_id).await?,
-                    request_id,
-                    &request,
-                    answers,
-                )
-                .await
-            {
-                Ok(()) => {
-                    let _ = state.db.remove_pending_request(request_id).await;
-                    send_session(
-                        bot,
-                        state,
-                        target,
-                        &session_id,
-                        "question",
-                        format!("Answer sent: {}", option.label),
-                    )
-                    .await?;
+            let mut answers = question_answers(&question.pending, request);
+            let value = option.resolved_value();
+            let next_step = if info.multiple {
+                let selected = &mut answers[index];
+                match selected.iter().position(|answer| answer == &value) {
+                    Some(position) => {
+                        selected.remove(position);
+                    }
+                    None => selected.push(value),
                 }
-                Err(error) => {
-                    send_session(
-                        bot,
-                        state,
-                        target,
-                        &session_id,
-                        "question",
-                        format!("Question reply failed: {error}"),
-                    )
-                    .await?;
+                step
+            } else {
+                answers[index] = vec![value];
+                if step + 1 < request.questions.len() {
+                    step + 1
+                } else {
+                    step
                 }
-            }
+            };
+            save_and_show_question(
+                bot,
+                state,
+                target,
+                &question.pending,
+                request,
+                answers,
+                next_step,
+            )
+            .await?;
         }
-        _ => {
-            send(bot, target, "Unknown action.").await?;
+        render::QuestionAction::Back | render::QuestionAction::Next => {
+            if request.questions.is_empty() {
+                send_session(
+                    bot,
+                    state,
+                    target,
+                    &question.pending.session_id,
+                    "question",
+                    "This request has no questions.",
+                )
+                .await?;
+                return Ok(());
+            }
+            let next_step = if matches!(action, render::QuestionAction::Next) {
+                (step + 1).min(request.questions.len() - 1)
+            } else {
+                step.saturating_sub(1)
+            };
+            let answers = question_answers(&question.pending, request);
+            save_and_show_question(
+                bot,
+                state,
+                target,
+                &question.pending,
+                request,
+                answers,
+                next_step,
+            )
+            .await?;
+        }
+        render::QuestionAction::Submit => {
+            let answers = question_answers(&question.pending, request);
+            if !render::question_all_answered(request, &answers) {
+                send(bot, target, "Answer every question before submitting.").await?;
+                return Ok(());
+            }
+            submit_question(bot, state, target, &question.pending, request, answers).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn save_and_show_question(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    pending: &PendingRequest,
+    request: &QuestionRequest,
+    answers: Vec<Vec<String>>,
+    step: usize,
+) -> Result<()> {
+    state
+        .db
+        .set_pending_progress(
+            target.conversation(),
+            &pending.request_id,
+            answers.clone(),
+            step,
+            None,
+        )
+        .await?;
+    show_question_step(bot, state, target, pending, request, &answers, step).await
+}
+
+async fn show_question_step(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    pending: &PendingRequest,
+    request: &QuestionRequest,
+    answers: &[Vec<String>],
+    step: usize,
+) -> Result<()> {
+    let text = render::question_step_text(request, answers, step);
+    let text = session_text(state, target, &pending.session_id, text).await?;
+    let markup = rows_to_markup(render::question_step_rows(request, answers, step));
+
+    if let Some(message_id) = pending.message_id {
+        let edit = bot
+            .edit_message_text(target.chat_id, MessageId(message_id), text.clone())
+            .reply_markup(markup.clone())
+            .link_preview_options(no_preview())
+            .await;
+        match edit {
+            Ok(_) => return Ok(()),
+            Err(teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
+                return Ok(());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    request_id = %pending.request_id,
+                    message_id,
+                    %error,
+                    "failed to edit question message"
+                );
+            }
         }
     }
 
+    let message = send_markup(bot, target, text, markup).await?;
+    link_session_message(state, target, message.id, &pending.session_id, "question").await;
+    state
+        .db
+        .set_pending_progress(
+            target.conversation(),
+            &pending.request_id,
+            answers.to_vec(),
+            step,
+            Some(message.id.0),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn submit_question(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    pending: &PendingRequest,
+    request: &QuestionRequest,
+    answers: Vec<Vec<String>>,
+) -> Result<()> {
+    let session_id = pending.session_id.clone();
+    match state
+        .backend
+        .reply_question(
+            &session_id,
+            &state.session_directory(&session_id).await?,
+            &pending.request_id,
+            request,
+            answers.clone(),
+        )
+        .await
+    {
+        Ok(()) => {
+            let _ = state.db.remove_pending_request(&pending.request_id).await;
+            let summary = render::question_answer_summary(request, &answers);
+            let text = session_text(state, target, &session_id, &summary).await?;
+            if let Some(message_id) = pending.message_id {
+                let edit = bot
+                    .edit_message_text(target.chat_id, MessageId(message_id), text)
+                    .reply_markup(InlineKeyboardMarkup::new(
+                        Vec::<Vec<InlineKeyboardButton>>::new(),
+                    ))
+                    .link_preview_options(no_preview())
+                    .await;
+                match edit {
+                    Ok(_) => return Ok(()),
+                    Err(teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            request_id = %pending.request_id,
+                            message_id,
+                            %error,
+                            "failed to edit answered question message"
+                        );
+                    }
+                }
+            }
+            send_session(bot, state, target, &session_id, "question", summary).await?;
+        }
+        Err(error) => {
+            send_session(
+                bot,
+                state,
+                target,
+                &session_id,
+                "question",
+                format!("Question reply failed: {error}"),
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1993,7 +2229,7 @@ async fn answer_pending_question(
     bot: &Bot,
     state: &AppState,
     target: ChatTarget,
-    pending: &crate::state::PendingRequest,
+    pending: &PendingRequest,
     text: &str,
 ) -> Result<()> {
     let Some(payload) = &pending.payload else {
@@ -2009,6 +2245,19 @@ async fn answer_pending_question(
         return Ok(());
     };
     let request: QuestionRequest = serde_json::from_str(payload)?;
+    if request.questions.is_empty() {
+        send_session(
+            bot,
+            state,
+            target,
+            &pending.session_id,
+            "question",
+            "This request has no questions.",
+        )
+        .await?;
+        return Ok(());
+    }
+
     let lines: Vec<String> = text
         .lines()
         .map(str::trim)
@@ -2016,77 +2265,54 @@ async fn answer_pending_question(
         .map(ToString::to_string)
         .collect();
 
-    let answers = if request.questions.len() == 1 {
+    let step = question_step(pending, &request);
+    let mut answers = question_answers(pending, &request);
+    if request.questions.len() == 1 {
         let question = &request.questions[0];
-        if question.multiple {
-            let values = text
-                .split(['\n', ','])
+        answers[0] = if question.multiple {
+            text.split(['\n', ','])
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            vec![values]
+                .collect()
         } else {
-            vec![vec![text.trim().to_string()]]
-        }
-    } else {
-        if lines.len() < request.questions.len() {
-            send_session(
-                bot,
-                state,
-                target,
-                &pending.session_id,
-                "question",
-                format!(
-                    "This request has {} questions. Send one answer per line.",
-                    request.questions.len()
-                ),
-            )
-            .await?;
-            return Ok(());
-        }
-        lines
-            .into_iter()
+            vec![text.trim().to_string()]
+        };
+    } else if lines.len() >= request.questions.len() {
+        answers = lines
+            .iter()
             .take(request.questions.len())
-            .map(|line| vec![line])
-            .collect()
-    };
-
-    match state
-        .backend
-        .reply_question(
-            &pending.session_id,
-            &state.session_directory(&pending.session_id).await?,
-            &pending.request_id,
-            &request,
-            answers,
-        )
-        .await
-    {
-        Ok(()) => {
-            let _ = state.db.remove_pending_request(&pending.request_id).await;
-            send_session(
-                bot,
-                state,
-                target,
-                &pending.session_id,
-                "question",
-                "Answer sent.",
-            )
-            .await?;
-        }
-        Err(error) => {
-            send_session(
-                bot,
-                state,
-                target,
-                &pending.session_id,
-                "question",
-                format!("Question reply failed: {error}"),
-            )
-            .await?;
+            .map(|line| vec![line.clone()])
+            .collect();
+    } else {
+        for (offset, line) in lines.iter().enumerate() {
+            let Some(index) = step.checked_add(offset) else {
+                break;
+            };
+            let Some(question) = request.questions.get(index) else {
+                break;
+            };
+            answers[index] = if question.multiple {
+                line.split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            } else {
+                vec![line.clone()]
+            };
         }
     }
+
+    if render::question_all_answered(&request, &answers) {
+        return submit_question(bot, state, target, pending, &request, answers).await;
+    }
+
+    let next = (step..request.questions.len())
+        .chain(0..step)
+        .find(|index| answers[*index].is_empty())
+        .unwrap_or(step);
+    save_and_show_question(bot, state, target, pending, &request, answers, next).await?;
     Ok(())
 }
 

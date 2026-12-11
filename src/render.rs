@@ -692,23 +692,194 @@ pub fn permission_message(request: &PermissionRequest) -> String {
     message
 }
 
-pub fn question_message(request: &QuestionRequest) -> String {
-    let mut message = String::from("Question");
-    for (index, question) in request.questions.iter().enumerate() {
-        message.push_str(&format!("\n\n{}. {}", index + 1, question.question));
-        if !question.header.is_empty() {
-            message.push_str(&format!("\n   [{}]", question.header));
-        }
-        for (option_index, option) in question.options.iter().enumerate() {
-            message.push_str(&format!("\n   {}. {}", option_index + 1, option.label));
-            if let Some(description) = &option.description
-                && !description.trim().is_empty()
-            {
-                message.push_str(&format!(" - {}", truncate(description, 200)));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionAction {
+    Select { question: usize, option: usize },
+    Back,
+    Next,
+    Submit,
+}
+
+impl QuestionAction {
+    pub fn callback_data(self, request_id: &str) -> String {
+        match self {
+            Self::Select { question, option } => {
+                format!("q:{question}:{option}:{request_id}")
             }
+            Self::Back => format!("qb:{request_id}"),
+            Self::Next => format!("qf:{request_id}"),
+            Self::Submit => format!("qz:{request_id}"),
         }
     }
+}
+
+pub fn parse_question_action(data: &str) -> Option<(QuestionAction, &str)> {
+    let parts: Vec<&str> = data.split(':').collect();
+    match parts.as_slice() {
+        ["q", question, option, request_id] => Some((
+            QuestionAction::Select {
+                question: question.parse().ok()?,
+                option: option.parse().ok()?,
+            },
+            request_id,
+        )),
+        ["qb", request_id] => Some((QuestionAction::Back, request_id)),
+        ["qf", request_id] => Some((QuestionAction::Next, request_id)),
+        ["qz", request_id] => Some((QuestionAction::Submit, request_id)),
+        _ => None,
+    }
+}
+
+pub fn question_step_text(
+    request: &QuestionRequest,
+    answers: &[Vec<String>],
+    step: usize,
+) -> String {
+    let total = request.questions.len();
+    let index = step.min(total.saturating_sub(1));
+    let Some(question) = request.questions.get(index) else {
+        return "Question".to_string();
+    };
+
+    let mut message = if total > 1 {
+        format!("Question {}/{}", index + 1, total)
+    } else {
+        "Question".to_string()
+    };
+    if !question.header.is_empty() {
+        message.push_str(&format!("\n[{}]", question.header));
+    }
+    message.push_str("\n\n");
+    message.push_str(&question.question);
+
+    for (option_index, option) in question.options.iter().enumerate() {
+        message.push_str(&format!("\n{}. {}", option_index + 1, option.label));
+        if let Some(description) = &option.description
+            && !description.trim().is_empty()
+        {
+            message.push_str(&format!(" - {}", truncate(description, 200)));
+        }
+    }
+
+    let selected = selected_labels(question, answers.get(index).map(Vec::as_slice));
+    if !selected.is_empty() {
+        message.push_str(&format!("\n\nSelected: {}", selected.join(", ")));
+    }
+    if question.custom {
+        message.push_str("\n\nReply to this message to type a custom answer.");
+    } else if question.options.is_empty() {
+        message.push_str("\n\nReply to this message with your answer.");
+    }
     message
+}
+
+pub fn question_step_rows(
+    request: &QuestionRequest,
+    answers: &[Vec<String>],
+    step: usize,
+) -> Vec<Vec<(String, String)>> {
+    let total = request.questions.len();
+    let index = step.min(total.saturating_sub(1));
+    let Some(question) = request.questions.get(index) else {
+        return Vec::new();
+    };
+
+    let chosen = answers.get(index);
+    let mut rows = Vec::new();
+    let mut current = Vec::new();
+    for (option_index, option) in question.options.iter().enumerate() {
+        let value = option.resolved_value();
+        let selected = chosen.is_some_and(|values| values.iter().any(|answer| answer == &value));
+        let label = if selected {
+            format!("✓ {}", truncate(&option.label, 36))
+        } else {
+            truncate(&option.label, 40)
+        };
+        let action = QuestionAction::Select {
+            question: index,
+            option: option_index,
+        };
+        current.push((label, action.callback_data(&request.id)));
+        if current.len() == 2 {
+            rows.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+
+    let mut navigation = Vec::new();
+    if index > 0 {
+        navigation.push((
+            "◀ Back".to_string(),
+            QuestionAction::Back.callback_data(&request.id),
+        ));
+    }
+    if index + 1 < total {
+        navigation.push((
+            "Next ▶".to_string(),
+            QuestionAction::Next.callback_data(&request.id),
+        ));
+    }
+    if !navigation.is_empty() {
+        rows.push(navigation);
+    }
+
+    if question_all_answered(request, answers) {
+        rows.push(vec![(
+            "Submit answers".to_string(),
+            QuestionAction::Submit.callback_data(&request.id),
+        )]);
+    }
+    rows
+}
+
+pub fn question_all_answered(request: &QuestionRequest, answers: &[Vec<String>]) -> bool {
+    !request.questions.is_empty()
+        && request
+            .questions
+            .iter()
+            .enumerate()
+            .all(|(index, _)| answers.get(index).is_some_and(|values| !values.is_empty()))
+}
+
+pub fn question_answer_summary(request: &QuestionRequest, answers: &[Vec<String>]) -> String {
+    let mut message = String::from("Answers sent.");
+    for (index, question) in request.questions.iter().enumerate() {
+        let selected = selected_labels(question, answers.get(index).map(Vec::as_slice));
+        let answer = if selected.is_empty() {
+            "(no answer)".to_string()
+        } else {
+            selected.join(", ")
+        };
+        message.push_str(&format!(
+            "\n\n{}. {}\n{}",
+            index + 1,
+            question.question,
+            answer
+        ));
+    }
+    message
+}
+
+fn selected_labels(
+    question: &crate::opencode::types::QuestionInfo,
+    answers: Option<&[String]>,
+) -> Vec<String> {
+    let Some(answers) = answers else {
+        return Vec::new();
+    };
+    answers
+        .iter()
+        .map(|answer| {
+            question
+                .options
+                .iter()
+                .find(|option| &option.resolved_value() == answer)
+                .map(|option| option.label.clone())
+                .unwrap_or_else(|| answer.clone())
+        })
+        .collect()
 }
 
 pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
@@ -1244,5 +1415,137 @@ mod tests {
         )];
 
         assert!(history_pastes(&test_session(), &messages, 4096).is_empty());
+    }
+
+    fn question_option(label: &str, value: &str) -> crate::opencode::types::QuestionOption {
+        crate::opencode::types::QuestionOption {
+            label: label.to_string(),
+            description: None,
+            value: Some(value.to_string()),
+        }
+    }
+
+    fn question_info(
+        text: &str,
+        options: Vec<crate::opencode::types::QuestionOption>,
+    ) -> crate::opencode::types::QuestionInfo {
+        crate::opencode::types::QuestionInfo {
+            question: text.to_string(),
+            header: String::new(),
+            options,
+            multiple: false,
+            custom: false,
+            key: None,
+            input_type: None,
+        }
+    }
+
+    fn question_request(questions: Vec<crate::opencode::types::QuestionInfo>) -> QuestionRequest {
+        QuestionRequest {
+            id: "que_1".to_string(),
+            session_id: "ses_1".to_string(),
+            questions,
+        }
+    }
+
+    #[test]
+    fn question_steps_show_progress_and_selected_answers() {
+        let request = question_request(vec![
+            question_info(
+                "Which mode?",
+                vec![
+                    question_option("Fast", "fast"),
+                    question_option("Safe", "safe"),
+                ],
+            ),
+            question_info("Which region?", vec![question_option("EU", "eu")]),
+        ]);
+
+        let text = question_step_text(&request, &[vec!["fast".to_string()]], 0);
+        assert!(text.starts_with("Question 1/2"));
+        assert!(text.contains("Which mode?"));
+        assert!(text.contains("Selected: Fast"));
+
+        let text = question_step_text(&request, &[vec!["fast".to_string()]], 1);
+        assert!(text.starts_with("Question 2/2"));
+        assert!(!text.contains("Selected:"));
+
+        let rows = question_step_rows(&request, &[vec!["fast".to_string()]], 0);
+        assert_eq!(rows[0][0].0, "✓ Fast");
+        assert_eq!(rows[0][0].1, "q:0:0:que_1");
+        assert_eq!(
+            rows[1],
+            vec![("Next ▶".to_string(), "qf:que_1".to_string())]
+        );
+    }
+
+    #[test]
+    fn question_steps_offer_submit_once_every_answer_is_chosen() {
+        let request = question_request(vec![
+            question_info("First?", vec![question_option("A", "a")]),
+            question_info("Second?", vec![question_option("B", "b")]),
+        ]);
+        let answers = vec![vec!["a".to_string()], vec!["b".to_string()]];
+        let rows = question_step_rows(&request, &answers, 1);
+        assert!(
+            rows.iter()
+                .flatten()
+                .any(|(label, data)| label == "Submit answers" && data == "qz:que_1")
+        );
+        assert!(
+            rows.iter()
+                .flatten()
+                .any(|(label, data)| label == "◀ Back" && data == "qb:que_1")
+        );
+
+        let partial = vec![vec!["a".to_string()], Vec::new()];
+        let rows = question_step_rows(&request, &partial, 1);
+        assert!(
+            !rows
+                .iter()
+                .flatten()
+                .any(|(label, _)| label == "Submit answers")
+        );
+        assert!(rows.iter().flatten().any(|(label, _)| label == "◀ Back"));
+        assert!(!rows.iter().flatten().any(|(label, _)| label == "Next ▶"));
+    }
+
+    #[test]
+    fn question_actions_round_trip_through_callback_data() {
+        let cases = [
+            (
+                QuestionAction::Select {
+                    question: 1,
+                    option: 2,
+                },
+                "que_1",
+            ),
+            (QuestionAction::Back, "que_1"),
+            (QuestionAction::Next, "que_1"),
+            (QuestionAction::Submit, "que_1"),
+        ];
+        for (action, request_id) in cases {
+            let data = action.callback_data(request_id);
+            assert_eq!(parse_question_action(&data), Some((action, request_id)));
+        }
+        assert_eq!(parse_question_action("p:o:per_1"), None);
+        let data = QuestionAction::Select {
+            question: 99,
+            option: 99,
+        }
+        .callback_data("que_0123456789abcdef0123456789abcdef");
+        assert!(data.len() <= 64);
+    }
+
+    #[test]
+    fn question_answer_summary_uses_option_labels() {
+        let request = question_request(vec![question_info(
+            "Which mode?",
+            vec![question_option("Fast", "fast")],
+        )]);
+        let summary = question_answer_summary(&request, &[vec!["fast".to_string()]]);
+        assert!(summary.contains("Answers sent."));
+        assert!(summary.contains("1. Which mode?"));
+        assert!(summary.contains("Fast"));
     }
 }

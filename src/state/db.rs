@@ -74,6 +74,10 @@ pub struct PendingRequest {
     pub payload: Option<String>,
     #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
+    pub answers: Vec<Vec<String>>,
+    #[serde(default)]
+    pub step: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -836,6 +840,8 @@ impl Db {
                     message_id,
                     payload,
                     created_at: now(),
+                    answers: Vec::new(),
+                    step: 0,
                 };
                 let key = pending_key(&request_id, chat_id, thread_id);
                 let bytes = encode(&record)?;
@@ -902,6 +908,40 @@ impl Db {
                 }
             }
             Ok(found)
+        })
+        .await
+    }
+
+    pub async fn set_pending_progress(
+        &self,
+        conversation: Conversation,
+        request_id: &str,
+        answers: Vec<Vec<String>>,
+        step: usize,
+        message_id: Option<i32>,
+    ) -> Result<()> {
+        let key = pending_key(request_id, conversation.chat_id, conversation.thread_id);
+        self.run(move |db| {
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(PENDING)?;
+                let mut record = {
+                    let Some(value) = table.get(key.as_str())? else {
+                        return Ok(());
+                    };
+                    decode::<PendingRequest>(value.value())?
+                };
+                record.answers = answers;
+                record.step = step;
+                if message_id.is_some() {
+                    record.message_id = message_id;
+                }
+                record.created_at = now();
+                let bytes = encode(&record)?;
+                table.insert(key.as_str(), bytes.as_slice())?;
+            }
+            write.commit()?;
+            Ok(())
         })
         .await
     }
@@ -1917,6 +1957,8 @@ mod tests {
                         message_id: Some(10),
                         payload: None,
                         created_at: 0,
+                        answers: Vec::new(),
+                        step: 0,
                     };
                     let key = format!("per_1{SEPARATOR}1");
                     let bytes = encode(&record)?;
@@ -2304,6 +2346,45 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn pending_question_progress_round_trips() {
+        let (_dir, db) = temp_db().await;
+        let conversation = Conversation {
+            chat_id: 1,
+            thread_id: None,
+        };
+        db.add_pending_request(
+            "que_1",
+            "question",
+            "ses_1",
+            Some(1),
+            None,
+            Some(10),
+            Some("{}"),
+        )
+        .await
+        .unwrap();
+
+        db.set_pending_progress(
+            conversation,
+            "que_1",
+            vec![vec!["fast".to_string()]],
+            1,
+            Some(11),
+        )
+        .await
+        .unwrap();
+
+        let pending = db
+            .get_pending_request(conversation, "que_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.answers, vec![vec!["fast".to_string()]]);
+        assert_eq!(pending.step, 1);
+        assert_eq!(pending.message_id, Some(11));
     }
 
     #[tokio::test]

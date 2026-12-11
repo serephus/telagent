@@ -178,9 +178,13 @@ delivery error.
 - Always
 - Deny
 
-`question.asked` becomes a Telegram message with option buttons when there is a
-single question. For custom or multi-question requests, reply to the message
-with text. For multiple questions, send one answer per line.
+`question.asked` becomes a Telegram message that walks through the request one
+question at a time. Tap an option to answer it; single-choice questions advance
+to the next question automatically. `◀ Back` and `Next ▶` move between
+questions, and the chosen answer is marked with a check. `Submit answers`
+appears once every question has an answer and sends them to opencode in one
+reply. Text answers still work: reply to the message with an answer to fill the
+current question, or send one answer per line to fill several questions at once.
 
 Permission confirmations include the permission name and patterns. Pending
 permission and question requests are reconciled with opencode, so expired or

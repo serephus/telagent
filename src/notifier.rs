@@ -407,7 +407,11 @@ impl Notifier {
         request: &QuestionRequest,
     ) -> Result<Vec<(i64, i32)>> {
         let text = self
-            .prepare_text(&render::question_message(request), "question", session)
+            .prepare_text(
+                &render::question_step_text(request, &[], 0),
+                "question",
+                session,
+            )
             .await;
         let payload = serde_json::to_string(request)?;
         self.notify_chats(
@@ -892,29 +896,8 @@ fn permission_markup(request_id: &str) -> NotificationMarkup {
 }
 
 fn question_markup(request: &QuestionRequest) -> Option<NotificationMarkup> {
-    if request.questions.len() != 1 {
-        return None;
-    }
-    let question = &request.questions[0];
-    if question.options.is_empty() {
-        return None;
-    }
-
-    let mut rows = Vec::new();
-    let mut current = Vec::new();
-    for (index, option) in question.options.iter().enumerate() {
-        current.push((
-            render::truncate(&option.label, 40),
-            format!("q:0:{index}:{}", request.id),
-        ));
-        if current.len() == 2 {
-            rows.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        rows.push(current);
-    }
-    Some(rows)
+    let rows = render::question_step_rows(request, &[], 0);
+    (!rows.is_empty()).then_some(rows)
 }
 
 fn inline_markup(markup: &NotificationMarkup) -> InlineKeyboardMarkup {

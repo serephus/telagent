@@ -280,6 +280,12 @@ pub struct QuestionOption {
     pub value: Option<String>,
 }
 
+impl QuestionOption {
+    pub fn resolved_value(&self) -> String {
+        self.value.clone().unwrap_or_else(|| self.label.clone())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawEvent {
     #[serde(rename = "type")]

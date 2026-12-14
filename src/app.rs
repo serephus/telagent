@@ -144,13 +144,18 @@ impl AppState {
         } else {
             info.time.created
         };
+        // opencode v2 `session.created`, `session.renamed` and `session.status`
+        // events carry no timestamps. Fall back to the recorded activity, then
+        // to the current time so a freshly created session does not keep a zero
+        // activity and sink to the end of /list.
         let last_active_at = if reported_activity > 0 {
             reported_activity
         } else {
             existing
                 .as_ref()
                 .map(|session| session.last_active_at)
-                .unwrap_or(0)
+                .filter(|value| *value > 0)
+                .unwrap_or_else(crate::state::now_millis)
         };
 
         let record = SessionRecord {
@@ -225,7 +230,7 @@ impl AppState {
             notification_pending: false,
             muted: false,
             topic_closed: false,
-            last_active_at: 0,
+            last_active_at: crate::state::now_millis(),
             updated_at: 0,
         };
         self.db.upsert_session(&session).await?;

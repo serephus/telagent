@@ -1574,10 +1574,14 @@ where
 }
 
 fn session_activity_at(session: &SessionRecord) -> i64 {
+    // `last_active_at` comes from opencode and is in milliseconds, while
+    // `updated_at` is written by `now()` in seconds. Normalize the fallback so
+    // legacy rows without an activity timestamp are not pushed to the bottom of
+    // the list just because the units differ.
     if session.last_active_at > 0 {
         session.last_active_at
     } else {
-        session.updated_at
+        session.updated_at.saturating_mul(1000)
     }
 }
 
@@ -1620,6 +1624,13 @@ pub fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 #[cfg(test)]
@@ -1836,6 +1847,31 @@ mod tests {
 
         let next = db.list_sessions_page("i", 2, 2).await.unwrap();
         assert!(next.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_sessions_page_orders_missing_activity_with_updated_at() {
+        let (_dir, db) = temp_db().await;
+        // `last_active_at` is in milliseconds, `updated_at` is in seconds.
+        // A record without opencode activity must not rank below every record
+        // that has one just because the units differ.
+        let mut active = session("i", "ses_active");
+        active.last_active_at = 1_700_000_000_000;
+        active.updated_at = 1_600_000_000;
+
+        let mut legacy = session("i", "ses_legacy");
+        legacy.last_active_at = 0;
+        legacy.updated_at = 1_800_000_000;
+
+        db.upsert_session(&active).await.unwrap();
+        db.upsert_session(&legacy).await.unwrap();
+
+        let page = db.list_sessions_page("i", 0, 2).await.unwrap();
+        let ids = page
+            .into_iter()
+            .map(|session| session.session_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["ses_legacy", "ses_active"]);
     }
 
     #[tokio::test]

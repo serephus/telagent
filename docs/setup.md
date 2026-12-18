@@ -144,7 +144,7 @@ discovery fails.
 
 The V2 adapter uses `/api/info`, `/api/event`, `/api/session`,
 `/api/session/active`, `/api/session/{id}/message`, `/api/session/{id}/prompt`,
-`/api/session/{id}/interrupt`, `/api/session/{id}/compact`, permission replies,
-and form replies. V2 replaced question endpoints with forms; telagent maps form
-fields onto the Telegram question flow and converts selected labels back into
-form values.
+`/api/session/{id}/generate`, `/api/session/{id}/interrupt`,
+`/api/session/{id}/compact`, permission replies, and form replies. V2 replaced
+question endpoints with forms; telagent maps form fields onto the Telegram
+question flow and converts selected labels back into form values.

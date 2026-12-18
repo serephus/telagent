@@ -99,10 +99,10 @@ missing or ambiguous.
 
 ```text
 /bind CODE       /unbind          /new [DIR] [PROMPT]
-/compact [ID]    /model           /list
-/topic ID        /status          /mute [ID]
-/unmute [ID]     /abort [ID]      /export [ID]
-/retry [ID]      /help
+/compact [ID]    /model           /btw [ID] QUESTION
+/list            /topic ID        /status
+/mute [ID]       /unmute [ID]     /abort [ID]
+/export [ID]     /retry [ID]      /help
 ```
 
 See [Telegram usage](docs/telegram.md) for command details, notifications,

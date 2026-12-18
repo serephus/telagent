@@ -44,6 +44,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "List models and switch the session model",
     },
     CommandSpec {
+        name: "btw",
+        usage: "[ID] QUESTION",
+        description: "Ask a side question without adding to the conversation",
+    },
+    CommandSpec {
         name: "list",
         usage: "",
         description: "List sessions",

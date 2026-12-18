@@ -388,6 +388,10 @@ impl OpenCodeBackend for V1Http {
         .await
     }
 
+    async fn generate(&self, _session_id: &str, _directory: &str, _prompt: &str) -> Result<String> {
+        bail!("side questions require the opencode V2 backend")
+    }
+
     async fn abort(&self, session_id: &str, directory: &str) -> Result<()> {
         self.post_empty(&format!("/session/{session_id}/abort"), directory)
             .await

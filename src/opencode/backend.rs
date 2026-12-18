@@ -64,6 +64,13 @@ pub trait OpenCodeBackend: Send + Sync {
         text: &str,
     ) -> anyhow::Result<()>;
 
+    async fn generate(
+        &self,
+        session_id: &str,
+        directory: &str,
+        prompt: &str,
+    ) -> anyhow::Result<String>;
+
     async fn abort(&self, session_id: &str, directory: &str) -> anyhow::Result<()>;
 
     async fn reply_permission(

@@ -470,6 +470,16 @@ impl OpenCodeBackend for V2Http {
         .await
     }
 
+    async fn generate(&self, session_id: &str, _directory: &str, prompt: &str) -> Result<String> {
+        let response: GenerateResponse = self
+            .post_json_decode(
+                &format!("/api/session/{session_id}/generate"),
+                &json!({ "prompt": prompt }),
+            )
+            .await?;
+        Ok(response.data.text)
+    }
+
     async fn abort(&self, session_id: &str, _directory: &str) -> Result<()> {
         self.post_empty(&format!("/api/session/{session_id}/interrupt"))
             .await
@@ -609,6 +619,16 @@ struct SessionsResponse {
 #[derive(Debug, Deserialize)]
 struct CreateSessionResponse {
     data: V2Session,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateResponse {
+    data: GenerateData,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenerateData {
+    text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1937,5 +1957,53 @@ mod integration_tests {
         let body = body.as_ref().unwrap();
         assert_eq!(body["model"]["id"], "gpt-5");
         assert_eq!(body["model"]["providerID"], "openai");
+    }
+
+    #[tokio::test]
+    async fn generates_transient_text_from_session_context() {
+        let captured: Captured = Arc::new(Mutex::new(None));
+        let handler_state = captured.clone();
+        let generate = post(
+            move |Path(session_id): Path<String>, Json(body): Json<Value>| {
+                let captured = handler_state.clone();
+                async move {
+                    *captured.lock().unwrap() = Some(json!({
+                        "sessionID": session_id,
+                        "body": body,
+                    }));
+                    Json(json!({
+                        "data": {
+                            "text": "It failed because of the missing fixture.",
+                            "tokens": {
+                                "input": 10,
+                                "output": 5,
+                                "reasoning": 0,
+                                "cache": {"read": 0, "write": 0},
+                                "total": 15
+                            },
+                            "cost": 0
+                        }
+                    }))
+                }
+            },
+        );
+        let router = Router::new().route("/api/session/{session_id}/generate", generate);
+        let url = spawn(router).await;
+        let client = V2Http::new(&OpenCodeConfig {
+            backend: "v2".to_string(),
+            url,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let answer = client
+            .generate("ses_1", "/tmp/project", "why did it fail?")
+            .await
+            .unwrap();
+        assert_eq!(answer, "It failed because of the missing fixture.");
+        let captured = captured.lock().unwrap();
+        let captured = captured.as_ref().unwrap();
+        assert_eq!(captured["sessionID"], "ses_1");
+        assert_eq!(captured["body"]["prompt"], "why did it fail?");
     }
 }

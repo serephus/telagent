@@ -24,6 +24,7 @@ pub type HandlerResult = ResponseResult<()>;
 const LIST_PAGE_SIZE: usize = 5;
 const MODEL_PAGE_SIZE: usize = 8;
 const TOPIC_LINK_TTL_SECS: u64 = 60;
+const SIDE_QUESTION_INSTRUCTIONS: &str = "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions.";
 
 #[derive(Clone, Copy)]
 struct ChatTarget {
@@ -676,6 +677,27 @@ async fn handle_command(
             handle_model_command(bot, state, target, reply_session_id, is_reply, conversation)
                 .await?;
         }
+        "btw" => {
+            let (explicit_session_id, question) = parse_btw_args(parsed.raw_args);
+            let Some(question) = question else {
+                send(bot, target, "Usage: /btw [ID] QUESTION").await?;
+                return Ok(());
+            };
+            let Some(session_id) = require_session_target(
+                bot,
+                state,
+                target,
+                conversation,
+                explicit_session_id.as_deref(),
+                reply_session_id,
+                is_reply,
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            send_side_question(bot, state, target, &session_id, &question).await?;
+        }
         "list" => {
             send_session_list(bot, state, target, 0, None).await?;
         }
@@ -917,6 +939,64 @@ async fn handle_command(
         }
     }
 
+    Ok(())
+}
+
+async fn send_side_question(
+    bot: &Bot,
+    state: &AppState,
+    target: ChatTarget,
+    session_id: &str,
+    question: &str,
+) -> Result<()> {
+    let directory = state.session_directory(session_id).await?;
+    let progress = send_session_message(
+        bot,
+        state,
+        target,
+        session_id,
+        "command",
+        "Asking side question...",
+    )
+    .await?;
+    let result = state
+        .backend
+        .generate(session_id, &directory, &side_question_prompt(question))
+        .await;
+    state
+        .notifier
+        .delete_telegram_message(Some(target.chat_id.0), Some(progress.id.0))
+        .await;
+    match result {
+        Ok(answer) => {
+            let answer = answer.trim();
+            let answer = if answer.is_empty() {
+                "No answer returned."
+            } else {
+                answer
+            };
+            send_session(
+                bot,
+                state,
+                target,
+                session_id,
+                "command",
+                format!("/btw {question}\n\n{answer}"),
+            )
+            .await?;
+        }
+        Err(error) => {
+            send_session(
+                bot,
+                state,
+                target,
+                session_id,
+                "command",
+                format!("Side question failed: {error}"),
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -2575,6 +2655,24 @@ fn parse_command(text: &str) -> Option<ParsedCommand<'_>> {
     })
 }
 
+fn parse_btw_args(input: &str) -> (Option<String>, Option<String>) {
+    let input = input.trim();
+    if input.is_empty() {
+        return (None, None);
+    }
+    if let Some((first, rest)) = input.split_once(char::is_whitespace)
+        && first.starts_with("ses_")
+        && !rest.trim().is_empty()
+    {
+        return (Some(first.to_string()), Some(rest.trim().to_string()));
+    }
+    (None, Some(input.to_string()))
+}
+
+fn side_question_prompt(question: &str) -> String {
+    format!("{SIDE_QUESTION_INSTRUCTIONS}\n\n{question}")
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ExportArgs {
     session_id: Option<String>,
@@ -2857,6 +2955,30 @@ mod tests {
                 Some("fix the build".to_string())
             )
         );
+    }
+
+    #[test]
+    fn parses_btw_question_and_optional_session_id() {
+        assert_eq!(
+            parse_btw_args("why did the test fail?"),
+            (None, Some("why did the test fail?".to_string()))
+        );
+        assert_eq!(
+            parse_btw_args("ses_1 why did the test fail?"),
+            (
+                Some("ses_1".to_string()),
+                Some("why did the test fail?".to_string())
+            )
+        );
+        assert_eq!(parse_btw_args("ses_1"), (None, Some("ses_1".to_string())));
+        assert_eq!(parse_btw_args("  "), (None, None));
+    }
+
+    #[test]
+    fn formats_side_question_prompt() {
+        let prompt = side_question_prompt("why did the test fail?");
+        assert!(prompt.starts_with(SIDE_QUESTION_INSTRUCTIONS));
+        assert!(prompt.ends_with("\n\nwhy did the test fail?"));
     }
 
     #[test]

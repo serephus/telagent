@@ -27,6 +27,7 @@ The bot needs administrator rights with **Manage Topics** to create topics.
 /new [DIRECTORY] [PROMPT]
 /compact [ID]
 /model
+/btw [ID] QUESTION
 /list
 /topic ID
 /status
@@ -112,6 +113,18 @@ switch applies from the next model call onward.
 
 The V1 backend records the switch with a synthetic no-reply prompt carrying the
 selected model. The V2 backend uses the model endpoint.
+
+## /btw
+
+`/btw QUESTION` asks a quick side question about the conversation so far. The
+answer uses the session's context and current model, and is not added to the
+session history. The session target comes from the bound topic, a replied-to
+session message, or an optional `ses_...` session ID at the start of the
+command. This command requires the V2 backend.
+
+```text
+/btw why did the test in step 2 fail?
+```
 
 ## /export
 

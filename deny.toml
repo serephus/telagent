@@ -10,6 +10,10 @@ ignore = [
   "RUSTSEC-2026-0173",
   # chrono is unmaintained; switching date libraries is not in scope.
   "RUSTSEC-2026-0543",
+  # eventsource-stream 0.2.3 (via reqwest-eventsource 0.6.0) has no fixed
+  # release yet. It only panics on a leading UTF-8 BOM in the SSE stream from
+  # the local opencode server, which we control.
+  "RUSTSEC-2026-0733",
 ]
 
 [licenses]
